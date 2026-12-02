@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 112 96" fill="none">
+  <defs>
+    <linearGradient id="favicon-left-grad" x1="20%" y1="0%" x2="80%" y2="100%">
+      <stop offset="0%" stop-color="#d916b8" />
+      <stop offset="32%" stop-color="#e879f9" />
+      <stop offset="60%" stop-color="#60a5fa" />
+      <stop offset="85%" stop-color="#7c3aed" />
+      <stop offset="100%" stop-color="#a21caf" />
+    </linearGradient>
+    <linearGradient id="favicon-right-grad" x1="10%" y1="100%" x2="90%" y2="10%">
+      <stop offset="0%" stop-color="#d916b8" />
+      <stop offset="45%" stop-color="#8b5cf6" />
+      <stop offset="100%" stop-color="#4f83ff" />
+    </linearGradient>
+    <mask id="favicon-left-mask">
+      <rect x="0" y="0" width="112" height="96" fill="white" />
+      <rect x="0" y="21.5" width="53" height="2.4" fill="black" />
+      <rect x="30" y="33.2" width="23" height="6.8" rx="0.5" fill="black" />
+      <rect x="30" y="48.2" width="23" height="6.8" rx="0.5" fill="black" />
+      <rect x="0" y="64" width="53" height="2.4" fill="black" />
+      <rect x="0" y="33.2" width="19" height="2.2" fill="black" />
+      <rect x="0" y="40.7" width="19" height="2.2" fill="black" />
+      <rect x="0" y="48.2" width="19" height="2.2" fill="black" />
+      <rect x="0" y="55.7" width="19" height="2.2" fill="black" />
+    </mask>
+  </defs>
+
+  <!-- Left Hemisphere with E cutout stripes -->
+  <path
+    d="M 52.5 16 C 50 9, 36 5, 29 12 C 23 11, 14 16, 13 26 C 7 29, 4 38, 7 45 C 4 53, 8 62, 14 66 C 14 75, 24 81, 35 79 C 41 82, 49 80, 52.5 76 Z"
+    fill="url(#favicon-left-grad)"
+    mask="url(#favicon-left-mask)"
+  />
+
+  <!-- Right Hemisphere with bottom stem -->
+  <path
+    d="M 56.5 16 C 59 9, 73 5, 80 12 C 86 11, 95 16, 96 26 C 102 29, 105 38, 102 45 C 105 53, 101 62, 95 66 C 95 75, 85 81, 74 79 L 77 91 C 77.3 92.2, 76.2 93, 74.8 92.6 L 67 89 C 65.5 88.4, 64.5 86.8, 64 84 L 62.5 78 C 59.5 78.2, 57.5 77.2, 56.5 76 Z"
+    fill="url(#favicon-right-grad)"
+  />
+
+  <!-- Dark Neural Network & IQ in Right Hemisphere -->
+  <g stroke="#091128" fill="#091128">
+    <!-- Top neural constellation -->
+    <polyline points="63.5,24.5 69.5,17 72.8,26.5 80.5,21 87.5,29.5" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+    <circle cx="63.5" cy="24.5" r="2.2" stroke="none" />
+    <circle cx="69.5" cy="17" r="2.4" stroke="none" />
+    <circle cx="72.8" cy="26.5" r="2.1" stroke="none" />
+    <circle cx="80.5" cy="21" r="2.4" stroke="none" />
+    <circle cx="87.5" cy="29.5" r="2.2" stroke="none" />
+
+    <!-- Right side neural branch from Q -->
+    <line x1="82.5" y1="46.5" x2="93.5" y2="46.5" stroke-width="1.8" stroke-linecap="round" />
+    <circle cx="93.5" cy="46.5" r="2.4" stroke="none" />
+
+    <!-- Bottom neural constellation -->
+    <polyline points="66.5,69.5 73.5,63 80.5,69 87,61.5" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+    <circle cx="66.5" cy="69.5" r="2.2" stroke="none" />
+    <circle cx="73.5" cy="63" r="2.1" stroke="none" />
+    <circle cx="80.5" cy="69" r="2.3" stroke="none" />
+    <circle cx="87" cy="61.5" r="2.2" stroke="none" />
+
+    <!-- Geometric bold IQ -->
+    <rect x="61.6" y="38.5" width="3.8" height="16" rx="0.5" stroke="none" />
+    <circle cx="75.5" cy="46.5" r="5.7" fill="none" stroke-width="3.5" />
+    <line x1="76.5" y1="48.5" x2="82.8" y2="55.2" stroke-width="3.3" stroke-linecap="round" />
+  </g>
+</svg>

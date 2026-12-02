@@ -1,0 +1,180 @@
+"""
+NSEP 2.0 - Employment and Career Datasets Service
+Provides verified catalog datasets for employment rates, technical skills ontology,
+and multi-domain job listings.
+"""
+
+import pandas as pd
+
+
+def load_unemployment() -> pd.DataFrame:
+    """Return labor market statistics by state and age bracket."""
+    records = [
+        {"State": "Kerala", "Age Group": "18-24", "Unemployment Rate (%)": 18.2, "Labor Force Participation (%)": 48.5},
+        {"State": "Kerala", "Age Group": "25-34", "Unemployment Rate (%)": 9.4, "Labor Force Participation (%)": 69.2},
+        {"State": "Kerala", "Age Group": "35-50", "Unemployment Rate (%)": 3.8, "Labor Force Participation (%)": 74.0},
+        {"State": "Haryana", "Age Group": "18-24", "Unemployment Rate (%)": 24.5, "Labor Force Participation (%)": 44.0},
+        {"State": "Haryana", "Age Group": "25-34", "Unemployment Rate (%)": 12.8, "Labor Force Participation (%)": 67.5},
+        {"State": "Haryana", "Age Group": "35-50", "Unemployment Rate (%)": 4.6, "Labor Force Participation (%)": 71.8},
+        {"State": "Karnataka", "Age Group": "18-24", "Unemployment Rate (%)": 11.2, "Labor Force Participation (%)": 56.4},
+        {"State": "Karnataka", "Age Group": "25-34", "Unemployment Rate (%)": 5.1, "Labor Force Participation (%)": 78.9},
+        {"State": "Karnataka", "Age Group": "35-50", "Unemployment Rate (%)": 2.4, "Labor Force Participation (%)": 82.1},
+        {"State": "Maharashtra", "Age Group": "18-24", "Unemployment Rate (%)": 13.0, "Labor Force Participation (%)": 54.0},
+        {"State": "Maharashtra", "Age Group": "25-34", "Unemployment Rate (%)": 6.2, "Labor Force Participation (%)": 76.2},
+        {"State": "Maharashtra", "Age Group": "35-50", "Unemployment Rate (%)": 2.8, "Labor Force Participation (%)": 80.5},
+        {"State": "Tamil Nadu", "Age Group": "18-24", "Unemployment Rate (%)": 12.5, "Labor Force Participation (%)": 55.8},
+        {"State": "Tamil Nadu", "Age Group": "25-34", "Unemployment Rate (%)": 5.8, "Labor Force Participation (%)": 77.4},
+        {"State": "Tamil Nadu", "Age Group": "35-50", "Unemployment Rate (%)": 2.6, "Labor Force Participation (%)": 81.0},
+        {"State": "Telangana", "Age Group": "18-24", "Unemployment Rate (%)": 13.8, "Labor Force Participation (%)": 53.2},
+        {"State": "Telangana", "Age Group": "25-34", "Unemployment Rate (%)": 6.5, "Labor Force Participation (%)": 75.8},
+        {"State": "Telangana", "Age Group": "35-50", "Unemployment Rate (%)": 3.0, "Labor Force Participation (%)": 79.2},
+        {"State": "Delhi NCR", "Age Group": "18-24", "Unemployment Rate (%)": 16.4, "Labor Force Participation (%)": 50.1},
+        {"State": "Delhi NCR", "Age Group": "25-34", "Unemployment Rate (%)": 7.8, "Labor Force Participation (%)": 73.6},
+        {"State": "Delhi NCR", "Age Group": "35-50", "Unemployment Rate (%)": 3.5, "Labor Force Participation (%)": 78.4},
+        {"State": "Gujarat", "Age Group": "18-24", "Unemployment Rate (%)": 8.6, "Labor Force Participation (%)": 61.2},
+        {"State": "Gujarat", "Age Group": "25-34", "Unemployment Rate (%)": 3.9, "Labor Force Participation (%)": 82.5},
+        {"State": "Gujarat", "Age Group": "35-50", "Unemployment Rate (%)": 1.9, "Labor Force Participation (%)": 86.0},
+    ]
+    return pd.DataFrame(records)
+
+
+def load_skills() -> pd.DataFrame:
+    """Return standardized skills taxonomy with domain and weight mappings."""
+    skills_data = [
+        {"skill": "python", "category": "Programming", "alias": "py, python3"},
+        {"skill": "java", "category": "Programming", "alias": "core java, j2ee"},
+        {"skill": "javascript", "category": "Frontend", "alias": "js, es6"},
+        {"skill": "typescript", "category": "Frontend", "alias": "ts"},
+        {"skill": "react", "category": "Frontend", "alias": "reactjs, react.js"},
+        {"skill": "node.js", "category": "Backend", "alias": "nodejs, node"},
+        {"skill": "sql", "category": "Database", "alias": "mysql, postgresql, t-sql"},
+        {"skill": "postgresql", "category": "Database", "alias": "postgres"},
+        {"skill": "mongodb", "category": "Database", "alias": "mongo, nosql"},
+        {"skill": "docker", "category": "DevOps", "alias": "containerization"},
+        {"skill": "kubernetes", "category": "DevOps", "alias": "k8s"},
+        {"skill": "aws", "category": "Cloud", "alias": "amazon web services"},
+        {"skill": "azure", "category": "Cloud", "alias": "microsoft azure"},
+        {"skill": "gcp", "category": "Cloud", "alias": "google cloud"},
+        {"skill": "machine learning", "category": "Data Science", "alias": "ml, scikit-learn"},
+        {"skill": "deep learning", "category": "Data Science", "alias": "neural networks, pytorch, tensorflow"},
+        {"skill": "pandas", "category": "Data Science", "alias": "numpy, data manipulation"},
+        {"skill": "data structures", "category": "Computer Science", "alias": "dsa, algorithms"},
+        {"skill": "git", "category": "Tools", "alias": "github, gitlab"},
+        {"skill": "ci/cd", "category": "DevOps", "alias": "continuous integration, pipelines"},
+        {"skill": "rest api", "category": "Backend", "alias": "fastapi, flask, rest"},
+        {"skill": "linux", "category": "Systems", "alias": "bash, shell scripting"},
+        {"skill": "communication", "category": "Soft Skills", "alias": "presentation, verbal"},
+        {"skill": "problem solving", "category": "Soft Skills", "alias": "critical thinking, analytics"},
+    ]
+    return pd.DataFrame(skills_data)
+
+
+def load_jobs() -> pd.DataFrame:
+    """Return realistic multi-domain enterprise job listings."""
+    jobs = [
+        {
+            "job_id": "JOB-101",
+            "role": "Full Stack Software Engineer",
+            "company": "Infosys Core Systems",
+            "domain": "Software Engineering",
+            "location": "Bengaluru, Karnataka",
+            "work_mode": "Hybrid",
+            "salary_min_lpa": 6.5,
+            "salary_max_lpa": 12.0,
+            "required_skills": "python, react, sql, git, rest api",
+            "preferred_skills": "docker, aws, typescript, ci/cd",
+            "description": "Architect and maintain enterprise web services, responsive portal interfaces, and transactional REST endpoints.",
+        },
+        {
+            "job_id": "JOB-102",
+            "role": "Junior Data Analyst",
+            "company": "Tata Consultancy Services",
+            "domain": "Data Analytics",
+            "location": "Pune, Maharashtra",
+            "work_mode": "On-site",
+            "salary_min_lpa": 4.5,
+            "salary_max_lpa": 7.5,
+            "required_skills": "python, sql, pandas, problem solving",
+            "preferred_skills": "machine learning, git, azure",
+            "description": "Extract operational telemetry, synthesize descriptive business dashboards, and validate analytical SQL pipelines.",
+        },
+        {
+            "job_id": "JOB-103",
+            "role": "Cloud DevOps Associate",
+            "company": "Wipro Cloud Infrastructure",
+            "domain": "Cloud & Infrastructure",
+            "location": "Hyderabad, Telangana",
+            "work_mode": "Hybrid",
+            "salary_min_lpa": 7.0,
+            "salary_max_lpa": 13.5,
+            "required_skills": "linux, docker, git, aws, ci/cd",
+            "preferred_skills": "kubernetes, python, terraform",
+            "description": "Manage containerized cloud deployments, automate CI/CD build scripts, and ensure high system availability.",
+        },
+        {
+            "job_id": "JOB-104",
+            "role": "AI / Machine Learning Engineer",
+            "company": "HCLTech Applied AI",
+            "domain": "Artificial Intelligence",
+            "location": "Noida, Delhi NCR",
+            "work_mode": "Hybrid",
+            "salary_min_lpa": 8.0,
+            "salary_max_lpa": 16.0,
+            "required_skills": "python, machine learning, pandas, deep learning, sql",
+            "preferred_skills": "docker, aws, rest api",
+            "description": "Develop and deploy predictive machine learning models, statistical evaluation pipelines, and fine-tuned embeddings.",
+        },
+        {
+            "job_id": "JOB-105",
+            "role": "Backend Systems Developer",
+            "company": "Persistent Systems",
+            "domain": "Software Engineering",
+            "location": "Bengaluru, Karnataka",
+            "work_mode": "Remote",
+            "salary_min_lpa": 8.5,
+            "salary_max_lpa": 15.0,
+            "required_skills": "python, sql, postgresql, rest api, docker",
+            "preferred_skills": "kubernetes, redis, aws, data structures",
+            "description": "Build resilient distributed microservices, optimized database query execution plans, and event-driven architectures.",
+        },
+        {
+            "job_id": "JOB-106",
+            "role": "Frontend Applications Engineer",
+            "company": "Zoho Corporation",
+            "domain": "Software Engineering",
+            "location": "Chennai, Tamil Nadu",
+            "work_mode": "On-site",
+            "salary_min_lpa": 6.0,
+            "salary_max_lpa": 11.5,
+            "required_skills": "javascript, typescript, react, git",
+            "preferred_skills": "rest api, docker, problem solving",
+            "description": "Implement modern, accessible UI components, handle asynchronous API state management, and optimize rendering speed.",
+        },
+        {
+            "job_id": "JOB-107",
+            "role": "Cybersecurity & Systems Analyst",
+            "company": "LTIMindtree Security Operations",
+            "domain": "Cybersecurity",
+            "location": "Mumbai, Maharashtra",
+            "work_mode": "Hybrid",
+            "salary_min_lpa": 6.5,
+            "salary_max_lpa": 12.5,
+            "required_skills": "linux, python, git, problem solving",
+            "preferred_skills": "aws, docker, rest api",
+            "description": "Audit security configurations, monitor vulnerability telemetry, and ensure compliance across enterprise network perimeters.",
+        },
+        {
+            "job_id": "JOB-108",
+            "role": "Product Solutions Specialist",
+            "company": "Cognizant Enterprise Solutions",
+            "domain": "Product & Management",
+            "location": "Gurugram, Haryana",
+            "work_mode": "Hybrid",
+            "salary_min_lpa": 5.5,
+            "salary_max_lpa": 10.0,
+            "required_skills": "sql, communication, problem solving",
+            "preferred_skills": "python, git, pandas",
+            "description": "Bridge technical engineering teams and enterprise business stakeholders with requirements documentation and data analysis.",
+        },
+    ]
+    return pd.DataFrame(jobs)

@@ -1,0 +1,418 @@
+import json, re, tempfile, sqlite3
+from pathlib import Path
+import pandas as pd
+import plotly.express as px
+import streamlit as st
+from services.db import init_db, register, login, get_profile, save_profile, save_history, history, applications, upsert_application, seed_jobs, all_jobs, save_interview, user_stats, admin_stats
+from services.data import load_unemployment, load_skills, load_jobs
+from services.recommend import norm, rank, jd_keywords, recommendation_comparison
+from services.ai import ask, career_prompt, configured
+from services.parsers import extract_text
+
+st.set_page_config(
+    page_title='NSEP 2.0',
+    page_icon='🇮🇳',
+    layout='wide',
+    initial_sidebar_state='expanded'
+)
+
+# Premium dark UI defaults
+px.defaults.template = "plotly_white"
+
+init_db()
+seed_jobs(load_jobs().itertuples(index=False, name=None))
+
+# ============================================================
+# NSEP 2.0 — PREMIUM BLUE / BLACK UI
+# ============================================================
+st.markdown('''
+<style>
+:root{--bg:#f5f6fb;--ink:#171827;--ink2:#303245;--muted:#767b8e;--line:#e6e7ef;--violet:#7657ff;--pink:#ef5b98;--coral:#ff8066;--mint:#20b394;--blue:#4d8dff;--shadow:0 12px 36px rgba(34,30,76,.07);--shadow-lg:0 30px 90px rgba(34,30,76,.14)}
+html{scroll-behavior:smooth}
+.stApp{background:radial-gradient(850px 540px at 90% -8%,rgba(166,108,255,.18),transparent 62%),radial-gradient(780px 540px at -10% 25%,rgba(77,141,255,.10),transparent 62%),radial-gradient(760px 520px at 68% 110%,rgba(32,179,148,.09),transparent 62%),var(--bg)!important;color:var(--ink)!important}
+.stApp:before,.stApp:after{content:"";position:fixed;pointer-events:none;z-index:0;border-radius:50%;filter:blur(3px);opacity:.65}.stApp:before{width:360px;height:360px;left:-170px;top:34%;background:radial-gradient(circle,rgba(118,87,255,.17),transparent 68%);animation:nsepOrbA 15s ease-in-out infinite alternate}.stApp:after{width:420px;height:420px;right:-190px;bottom:4%;background:radial-gradient(circle,rgba(239,91,152,.14),transparent 68%);animation:nsepOrbB 19s ease-in-out infinite alternate}
+@keyframes nsepOrbA{from{transform:translate3d(0,-18px,0) scale(.92)}to{transform:translate3d(42px,20px,0) scale(1.08)}}@keyframes nsepOrbB{from{transform:translate3d(0,18px,0) scale(1)}to{transform:translate3d(-40px,-25px,0) scale(.9)}}@keyframes nsepReveal{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:translateY(0)}}@keyframes nsepShimmer{0%{background-position:0% 50%}100%{background-position:200% 50%}}@keyframes nsepHero{0%{background-position:0% 50%}100%{background-position:100% 45%}}@keyframes nsepRing{0%,100%{transform:scale(.98);opacity:.5}50%{transform:scale(1.04);opacity:.85}}
+[data-testid="stHeader"]{background:rgba(245,246,251,.72)!important;backdrop-filter:blur(22px);border-bottom:1px solid rgba(230,231,239,.7)}#MainMenu,footer{visibility:hidden}.block-container{max-width:1540px;padding:2rem 3.4rem 4.8rem;position:relative;z-index:1;animation:nsepReveal .45s ease both}
+/* Sidebar */
+[data-testid="stSidebar"]{background:rgba(250,250,253,.84)!important;border-right:1px solid var(--line)!important;box-shadow:18px 0 60px rgba(34,30,76,.055);backdrop-filter:blur(30px)}[data-testid="stSidebar"]>div:first-child{padding:1.2rem .75rem 1rem}[data-testid="stSidebar"] *{color:var(--ink2)}[data-testid="stSidebar"] [data-testid="stCaptionContainer"] p{color:var(--muted)!important}
+.nsep-brand{padding:.55rem .65rem 1rem}.nsep-brand-title{font-size:1.72rem;line-height:1;font-weight:950;letter-spacing:-.065em;color:var(--ink)}.nsep-brand-title span{background:linear-gradient(90deg,var(--violet),var(--pink),var(--coral));background-size:180% 100%;-webkit-background-clip:text;background-clip:text;color:transparent;animation:nsepShimmer 6s linear infinite}.nsep-brand-sub{margin-top:.52rem;color:#85899b!important;font-size:.64rem;letter-spacing:.095em;text-transform:uppercase;font-weight:850}
+.nsep-user{margin:.25rem .25rem 1rem;padding:1rem;border:1px solid rgba(225,226,236,.95);background:linear-gradient(145deg,rgba(255,255,255,.97),rgba(246,245,252,.9));border-radius:19px;box-shadow:0 10px 30px rgba(34,30,76,.055);position:relative;overflow:hidden}.nsep-user:before{content:"";position:absolute;inset:0 auto auto 0;width:100%;height:3px;background:linear-gradient(90deg,var(--violet),var(--pink),var(--coral))}.nsep-user-name{font-weight:900;color:var(--ink)!important;letter-spacing:-.02em;font-size:1rem}.nsep-user-role{color:var(--muted)!important;font-size:.7rem;margin-top:.16rem}.nsep-ai{display:inline-flex;align-items:center;gap:.4rem;margin-top:.65rem;padding:.34rem .62rem;border-radius:999px;background:linear-gradient(90deg,#f0edff,#fff0f5);border:1px solid #e2dcff;color:#5a48ca!important;font-size:.66rem;font-weight:900}.nsep-ai:before{content:"";width:6px;height:6px;border-radius:50%;background:var(--mint);box-shadow:0 0 0 4px rgba(32,179,148,.12)}
+[data-testid="stSidebar"] [data-testid="stRadio"]>div{gap:.18rem}[data-testid="stSidebar"] [data-testid="stRadio"] label{padding:.66rem .72rem!important;margin:.03rem 0!important;border-radius:13px!important;border:1px solid transparent;transition:all .2s ease;cursor:pointer}[data-testid="stSidebar"] [data-testid="stRadio"] label:hover{background:rgba(255,255,255,.8)!important;transform:translateX(3px);border-color:#e7e6ef!important;box-shadow:0 5px 16px rgba(34,30,76,.035)}[data-testid="stSidebar"] [data-testid="stRadio"] label p{color:#686c7d!important;font-size:.81rem!important;font-weight:700!important}[data-testid="stSidebar"] [data-testid="stRadio"] label:has(input:checked){background:linear-gradient(100deg,#eeeaff,#fff0f5)!important;border-color:#ded7ff!important;box-shadow:0 8px 24px rgba(118,87,255,.08)}[data-testid="stSidebar"] [data-testid="stRadio"] label:has(input:checked) p{color:#4f3fc1!important;font-weight:900!important}
+/* Typography */
+h1,h2,h3,h4{color:var(--ink)!important;letter-spacing:-.05em!important}h1{font-size:2.55rem!important;font-weight:950!important;line-height:1.02!important}h2{font-size:1.72rem!important;font-weight:900!important}h3{font-size:1.18rem!important;font-weight:900!important}.stMarkdown p,.stMarkdown li{color:#52576a}.stCaption,[data-testid="stCaptionContainer"] p{color:var(--muted)!important}.muted{font-size:.66rem!important;font-weight:950!important;letter-spacing:.14em!important;color:#775ee7!important;text-transform:uppercase!important;margin-bottom:.4rem}
+/* Hero */
+.hero{position:relative;overflow:hidden;margin:.1rem 0 1.45rem;padding:2.7rem 2.85rem;border-radius:30px;color:#fff;border:1px solid rgba(255,255,255,.34);background:linear-gradient(125deg,#151524 0%,#27213d 34%,#654ed4 70%,#d45e8d 120%);background-size:180% 180%;animation:nsepHero 12s ease-in-out infinite alternate;box-shadow:var(--shadow-lg);isolation:isolate}.hero:before{content:"";position:absolute;width:420px;height:420px;right:-120px;top:-245px;border-radius:50%;border:1px solid rgba(255,255,255,.22);box-shadow:0 0 0 30px rgba(255,255,255,.025),0 0 0 65px rgba(255,255,255,.018),0 0 90px rgba(255,255,255,.05);animation:nsepRing 5.5s ease-in-out infinite}.hero:after{content:"";position:absolute;width:250px;height:250px;left:-95px;bottom:-160px;border-radius:50%;background:radial-gradient(circle,rgba(77,141,255,.27),transparent 68%);filter:blur(5px)}.hero h1{color:#fff!important;font-size:3rem!important;font-weight:950!important;letter-spacing:-.07em!important;margin:0!important;position:relative;z-index:2}.hero p{color:rgba(255,255,255,.84)!important;margin:.72rem 0 0!important;font-size:.98rem;max-width:850px;line-height:1.6;position:relative;z-index:2}
+/* Metrics/cards */
+[data-testid="stMetric"]{background:rgba(255,255,255,.92)!important;border:1px solid rgba(228,229,238,.96)!important;border-radius:20px!important;padding:1.12rem 1.15rem!important;box-shadow:var(--shadow)!important;transition:transform .22s ease,box-shadow .22s ease,border-color .22s ease!important;backdrop-filter:blur(14px)}[data-testid="stMetric"]:hover{transform:translateY(-4px);box-shadow:0 20px 50px rgba(34,30,76,.11)!important;border-color:#d7d0ff!important}[data-testid="stMetricLabel"]{color:#7a7e90!important;font-size:.72rem!important;font-weight:850!important}[data-testid="stMetricValue"]{color:var(--ink)!important;font-size:2.05rem!important;font-weight:950!important;letter-spacing:-.06em}[data-testid="stMetricDelta"]{font-weight:850!important}[data-testid="stVerticalBlockBorderWrapper"]{background:rgba(255,255,255,.84)!important;border:1px solid rgba(228,229,238,.96)!important;border-radius:20px!important;box-shadow:0 10px 34px rgba(34,30,76,.05)!important;backdrop-filter:blur(14px);transition:transform .2s ease,box-shadow .2s ease,border-color .2s ease!important}[data-testid="stVerticalBlockBorderWrapper"]:hover{transform:translateY(-2px);border-color:#ddd7ff!important;box-shadow:0 17px 44px rgba(34,30,76,.075)!important}
+/* Forms */
+[data-testid="stTextInput"] label,[data-testid="stTextArea"] label,[data-testid="stNumberInput"] label,[data-testid="stSelectbox"] label,[data-testid="stMultiSelect"] label,[data-testid="stSlider"] label,[data-testid="stFileUploader"] label{color:#383b4c!important;font-weight:850!important;font-size:.77rem!important}[data-baseweb="input"],[data-baseweb="textarea"],[data-baseweb="select"]>div{background:rgba(255,255,255,.97)!important;color:#171827!important;border:1px solid #dfe0e8!important;border-radius:13px!important;box-shadow:inset 0 1px 0 rgba(255,255,255,.9),0 3px 12px rgba(34,30,76,.025)!important;transition:border-color .18s ease,box-shadow .18s ease!important}[data-baseweb="input"]:focus-within,[data-baseweb="textarea"]:focus-within,[data-baseweb="select"]:focus-within{border-color:#907cff!important;box-shadow:0 0 0 4px rgba(118,87,255,.10)!important}input,textarea{color:#171827!important;-webkit-text-fill-color:#171827!important}input::placeholder,textarea::placeholder{color:#a0a3b0!important;opacity:1!important}[data-baseweb="select"] *{color:#292c3a!important}[data-baseweb="popover"]{background:#fff!important;border:1px solid #e2e2ea!important;border-radius:14px!important;box-shadow:0 24px 70px rgba(34,30,76,.16)!important}[role="option"]{background:#fff!important;color:#292c3a!important}[role="option"] *{color:#292c3a!important}[role="option"]:hover{background:#f1eeff!important}
+/* Buttons */
+.stButton>button,.stFormSubmitButton>button,.stDownloadButton>button{min-height:2.72rem;border:1px solid transparent!important;border-radius:13px!important;background:linear-gradient(100deg,#201d31,#5144a9,#d15b8d)!important;background-size:190% 100%!important;color:#fff!important;font-weight:900!important;box-shadow:0 10px 25px rgba(76,57,150,.16)!important;transition:transform .2s ease,box-shadow .2s ease,background-position .3s ease!important}.stButton>button:hover,.stFormSubmitButton>button:hover,.stDownloadButton>button:hover{transform:translateY(-2px);background-position:100% 50%!important;box-shadow:0 16px 36px rgba(76,57,150,.22)!important}.stButton>button:active,.stFormSubmitButton>button:active{transform:translateY(0)}.stButton>button[kind="secondary"]{background:rgba(255,255,255,.96)!important;color:#343747!important;border:1px solid #dddde6!important;box-shadow:0 7px 20px rgba(34,30,76,.05)!important}
+/* Tabs/alerts/upload/data */
+.stTabs [data-baseweb="tab-list"]{gap:.25rem;border-bottom:1px solid var(--line)}.stTabs [data-baseweb="tab"]{color:#7a7e90!important;font-weight:850!important;padding:.74rem 1rem!important}.stTabs [aria-selected="true"]{color:#5140c1!important}.stTabs [data-baseweb="tab-highlight"]{background:linear-gradient(90deg,var(--violet),var(--pink),var(--coral))!important;height:3px!important;border-radius:3px}[data-testid="stExpander"]{background:rgba(255,255,255,.84)!important;border:1px solid var(--line)!important;border-radius:16px!important;overflow:hidden;transition:box-shadow .2s ease,border-color .2s ease}[data-testid="stExpander"]:hover{border-color:#ddd7ff!important;box-shadow:0 10px 30px rgba(34,30,76,.05)}[data-testid="stExpander"] summary,[data-testid="stExpander"] summary *{color:#303344!important;font-weight:820!important}[data-testid="stAlert"]{border-radius:15px!important;border:1px solid #e2e1e8!important;box-shadow:0 7px 22px rgba(34,30,76,.035)!important}[data-testid="stAlert"] p{color:#414557!important}[data-testid="stFileUploaderDropzone"]{background:linear-gradient(145deg,#fff,#faf9ff)!important;border:1px dashed #c8c4dc!important;border-radius:17px!important;transition:all .2s ease}[data-testid="stFileUploaderDropzone"]:hover{border-color:#907cff!important;box-shadow:0 10px 30px rgba(118,87,255,.07)}[data-testid="stFileUploaderDropzone"] *{color:#626678!important}[data-testid="stFileUploaderDropzone"] button{background:#fff!important;color:#5140c1!important;border:1px solid #dedbea!important}[data-testid="stDataFrame"]{border:1px solid var(--line);border-radius:16px;overflow:hidden}a{color:#5b48d1!important;font-weight:800}a:hover{color:#e45f83!important}
+/* Charts */
+.js-plotly-plot{background:rgba(255,255,255,.88)!important;border:1px solid rgba(228,229,238,.96);border-radius:20px;overflow:hidden;box-shadow:0 12px 35px rgba(34,30,76,.055)}.js-plotly-plot .plotly .modebar{opacity:.22;transition:opacity .2s ease}.js-plotly-plot:hover .plotly .modebar{opacity:.8}hr{border-color:var(--line)!important}[data-testid="stForm"]{background:rgba(255,255,255,.84);border:1px solid rgba(228,229,238,.96);border-radius:22px!important;padding:1.25rem!important;box-shadow:var(--shadow)!important}
+.nsep-chip{display:inline-flex;align-items:center;gap:.35rem;padding:.35rem .62rem;border-radius:999px;background:#f0edff;border:1px solid #e0d9ff;color:#5745c6;font-size:.68rem;font-weight:900}.nsep-section{margin:1.35rem 0 .7rem;display:flex;align-items:center;gap:.65rem}.nsep-section:after{content:"";height:1px;flex:1;background:linear-gradient(90deg,#e4e4ed,transparent)}
+::-webkit-scrollbar{width:10px;height:10px}::-webkit-scrollbar-track{background:transparent}::-webkit-scrollbar-thumb{background:#cbcbd6;border-radius:999px;border:3px solid transparent;background-clip:padding-box}
+@media (max-width:1100px){.block-container{padding:1.6rem 1.5rem 3.5rem}.hero{padding:2.2rem 2rem}.hero h1{font-size:2.35rem!important}}@media (max-width:700px){.block-container{padding:1rem .85rem 3rem}.hero{border-radius:22px;padding:1.75rem 1.35rem}.hero h1{font-size:1.9rem!important}.nsep-brand-title{font-size:1.48rem}.stButton>button{min-height:2.55rem}}@media (prefers-reduced-motion:reduce){*,*:before,*:after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;scroll-behavior:auto!important}}
+
+.admin-hero{position:relative;overflow:hidden}.admin-hero:after{content:'✦';position:absolute;right:7%;top:18%;font-size:9rem;opacity:.07;transform:rotate(12deg)}
+.admin-strip{margin:1rem 0 1.5rem;padding:.85rem 1.1rem;border:1px solid rgba(124,58,237,.15);background:rgba(255,255,255,.64);border-radius:16px;color:#465066;box-shadow:0 8px 24px rgba(35,25,75,.05)}.admin-strip span:first-child{color:#10b981}.admin-dot{margin:0 .45rem;color:#c4b5fd}.section-kicker{font-size:.72rem;font-weight:800;letter-spacing:.14em;color:#7c3aed;margin:.3rem 0 .7rem}
+</style>
+''', unsafe_allow_html=True)
+
+
+def auth():
+    st.markdown('<div class="hero"><h1>NSEP <span style="color:#93c5fd">2.0</span></h1><p>Employment Intelligence &nbsp;•&nbsp; Career Recommendation &nbsp;•&nbsp; AI Career Assistant</p></div>', unsafe_allow_html=True)
+    a,b=st.columns([1.15,1])
+    with a:
+        st.subheader('A complete career decision-support platform')
+        st.write('Build a candidate profile, understand employment patterns, discover suitable jobs, identify skill gaps, create a learning plan, analyze resumes, practise interviews and track applications.')
+        for x in ['📊 Employment intelligence','🎯 Explainable recommendations','🧩 Skill-gap analysis','🗺️ Personalized roadmap','📄 Resume/JD analyzer','🎤 Mock interviews','📌 Application tracker']: st.write(x)
+    with b:
+        t1,t2=st.tabs(['Sign in','Create account'])
+        with t1:
+            with st.form('login'):
+                e=st.text_input('Email'); p=st.text_input('Password',type='password'); ok=st.form_submit_button('Sign in',use_container_width=True)
+            if ok:
+                u=login(e,p)
+                if u: st.session_state.user=u; st.rerun()
+                else: st.error('Email or password is incorrect.')
+        with t2:
+            with st.form('register'):
+                n=st.text_input('Full name'); e=st.text_input('Email address'); p=st.text_input('Password',type='password'); c=st.text_input('Confirm password',type='password'); ok=st.form_submit_button('Create account',use_container_width=True)
+            if ok:
+                if not n.strip() or not re.match(r'^[^\s@]+@[^\s@]+\.[^\s@]+$',e): st.error('Enter a valid name and email.')
+                elif len(p)<8: st.error('Password must contain at least 8 characters.')
+                elif p!=c: st.error('Passwords do not match.')
+                else:
+                    good,msg=register(n,e,p); (st.success if good else st.error)(msg)
+
+if 'user' not in st.session_state: auth(); st.stop()
+user=st.session_state.user; jobs=all_jobs(); skills_df=load_skills(); u_df=load_unemployment(); profile=get_profile(user['id']); stats=user_stats(user['id'])
+
+pages=['Dashboard','Candidate Profile','Job Intelligence','Skill Gap & Roadmap','Resume & JD Analyzer','AI Career Assistant','Mock Interview','Application Tracker','Learning Hub','My History','Settings']
+if user.get('role')=='admin': pages.append('Admin Control Center')
+pages.append('About')
+with st.sidebar:
+    st.markdown('''<div class="nsep-brand"><div class="nsep-brand-title">NSEP <span>2.0</span></div><div class="nsep-brand-sub">AI-Assisted Employment Intelligence</div></div>''', unsafe_allow_html=True)
+    st.markdown(f'''<div class="nsep-user"><div class="nsep-user-name">{user['name']}</div><div class="nsep-user-role">Career intelligence workspace</div><div class="nsep-ai">● Gemini {'Configured' if configured() else 'Fallback mode'}</div></div>''', unsafe_allow_html=True)
+    page=st.radio('Navigate',pages,label_visibility='collapsed')
+    st.markdown('<div style="height:.45rem"></div>', unsafe_allow_html=True)
+    if st.button('Sign out',use_container_width=True): st.session_state.pop('user'); st.rerun()
+
+
+def readiness(p):
+    if not p: return 0, {'Skills':0,'Projects':0,'Resume':0,'Certifications':0,'Interview':0,'Experience':0}
+    skills=min(100,len(norm(p.get('skills_text','')))*12); projects=min(100,len([x for x in str(p.get('projects','')).splitlines() if x.strip()])*30)
+    cert=min(100,len([x for x in str(p.get('certifications','')).splitlines() if x.strip()])*35); exp={'Beginner':35,'Some projects or internship':70,'Experienced':100}.get(p.get('experience'),35)
+    resume=70 if p.get('projects') and p.get('skills_text') else 35; interview=70 if stats['interviews'] else 20
+    parts={'Skills':skills,'Projects':projects,'Resume':resume,'Certifications':cert,'Interview':interview,'Experience':exp}
+    score=round(skills*.30+projects*.20+resume*.15+cert*.10+interview*.15+exp*.10)
+    return score,parts
+
+if page=='Dashboard':
+    st.markdown('<div class="hero"><h1>Employment Intelligence</h1><p>Turn your profile into explainable matches, skill priorities and measurable career actions.</p></div>',unsafe_allow_html=True)
+    score,parts=readiness(profile)
+    c1,c2,c3,c4=st.columns(4); c1.metric('Career readiness',f'{score}/100'); c2.metric('Job roles',len(jobs)); c3.metric('Applications',stats['applications']); c4.metric('Interview attempts',stats['interviews'])
+    if profile:
+        st.subheader('Your readiness breakdown'); d=pd.DataFrame({'Area':list(parts),'Score':list(parts.values())}); st.plotly_chart(px.bar(d,x='Area',y='Score',range_y=[0,100],text_auto=True),use_container_width=True)
+    else: st.info('Complete your Candidate Profile to unlock personalized intelligence.')
+    st.subheader('Employment overview'); c1,c2=st.columns(2)
+    with c1:
+        s=u_df.groupby('State',as_index=False)['Unemployment Rate (%)'].mean().sort_values('Unemployment Rate (%)',ascending=False); st.plotly_chart(px.bar(s,x='State',y='Unemployment Rate (%)',text_auto='.1f'),use_container_width=True)
+    with c2:
+        a=u_df.groupby('Age Group',as_index=False)['Unemployment Rate (%)'].mean(); st.plotly_chart(px.line(a,x='Age Group',y='Unemployment Rate (%)',markers=True),use_container_width=True)
+    st.caption('Demo dataset • Replace with cited official/reputable data before final submission.')
+
+elif page=='Candidate Profile':
+    st.markdown('<div class="muted">PROFILE / PERSONALIZATION</div>', unsafe_allow_html=True); st.title('Candidate Intelligence Profile'); st.caption('This profile powers recommendations, skill gaps, AI guidance and readiness scoring.')
+    edu=['10th','12th','Diploma','Undergraduate','Postgraduate','Other']; exp=['Beginner','Some projects or internship','Experienced']
+    with st.form('profile'):
+        c1,c2=st.columns(2)
+        with c1:
+            name=st.text_input('Name',profile.get('name',user['name'])); education=st.selectbox('Highest education',edu,index=edu.index(profile.get('education','Undergraduate')) if profile.get('education','Undergraduate') in edu else 3); field=st.text_input('Degree / study area',profile.get('field','')); cgpa=st.number_input('CGPA / score',0.0,10.0,float(profile.get('cgpa',0)),.01); grad=st.number_input('Graduation year',2020,2035,int(profile.get('graduation_year',2027))); location=st.text_input('Preferred location',profile.get('location',''))
+        with c2:
+            st_skills=st.text_area('Skills',profile.get('skills_text',''),placeholder='Python, SQL, Git, communication'); interests=st.text_input('Career interests / target domains',profile.get('interests','')); experience=st.selectbox('Experience level',exp,index=exp.index(profile.get('experience','Beginner')) if profile.get('experience','Beginner') in exp else 0); certs=st.text_area('Certifications (one per line)',profile.get('certifications','')); projects=st.text_area('Projects (one per line)',profile.get('projects','')); salary=st.slider('Expected salary (LPA)',3,30,int(profile.get('salary',6))); mode=st.multiselect('Preferred work mode',['Remote','Hybrid','On-site'],profile.get('work_mode',['Hybrid']))
+        if st.form_submit_button('Save profile',type='primary'):
+            profile={'name':name.strip(),'education':education,'field':field.strip(),'cgpa':cgpa,'graduation_year':grad,'location':location.strip(),'skills_text':st_skills,'skills':norm(st_skills),'interests':interests.strip(),'experience':experience,'certifications':certs,'projects':projects,'salary':salary,'work_mode':mode}; save_profile(user['id'],profile); save_history(user['id'],'Candidate Profile',profile,'Profile updated.'); st.success('Profile saved.'); st.rerun()
+    if profile:
+        st.subheader('Normalized skill profile'); st.write(' • '.join(profile.get('skills',norm(profile.get('skills_text','')))))
+
+elif page=='Job Intelligence':
+    st.title('🎯 Job Intelligence & Explainable Matching')
+    if not profile: st.info('Create your Candidate Profile first.')
+    else:
+        method=st.selectbox('Recommendation method',['hybrid','weighted','semantic'],format_func=lambda x:{'hybrid':'Hybrid (recommended)','weighted':'Weighted skill/profile','semantic':'TF-IDF semantic similarity'}[x])
+        results=rank(profile,jobs,method); domain=st.selectbox('Domain',['All']+sorted(set(j['domain'] for j in jobs))); min_salary=st.slider('Minimum salary (LPA)',0,20,int(profile.get('salary',6)))
+        if domain!='All': results=[r for r in results if r['domain']==domain]
+        results=[r for r in results if r['salary_max_lpa']>=min_salary]
+        for r in results[:10]:
+            with st.container(border=True):
+                c1,c2,c3=st.columns([3,1,1]); c1.subheader(f"{r['role']} · {r['company']}"); c1.caption(f"{r['domain']} • {r['location']} • {r['work_mode']}"); c2.metric('Match',f"{r['hybrid_match' if method=='hybrid' else 'match' if method=='weighted' else 'semantic_score']}%" ); c3.metric('Salary',f"₹{r['salary_min_lpa']:.0f}–{r['salary_max_lpa']:.0f} LPA")
+                st.write(r['description']); st.write('**Matched skills:** '+(', '.join(r['matched']) if r['matched'] else 'None yet')); st.write('**Priority gaps:** '+(', '.join(r['missing'][:6]) if r['missing'] else 'No required-skill gaps'))
+                with st.expander('Why this recommendation?'):
+                    st.write(f"Weighted score: {r['match']}/100 · Semantic similarity: {r['semantic_score']}/100 · Hybrid score: {r['hybrid_match']}/100")
+                    st.write('Preferred skills matched: '+(', '.join(r['preferred_matched']) if r['preferred_matched'] else 'None'))
+                if st.button('Save to applications',key='save_'+r['job_id']): upsert_application(user['id'],r['job_id'],'Saved'); st.success('Saved.')
+        if results:
+            chart=pd.DataFrame([{'Role':r['role'],'Match':r['hybrid_match' if method=='hybrid' else 'match' if method=='weighted' else 'semantic_score']} for r in results[:10]]); st.plotly_chart(px.bar(chart,x='Match',y='Role',orientation='h',range_x=[0,100]),use_container_width=True)
+            if st.button('Save recommendation results to history'):
+                save_history(user['id'],'Job Recommendation',{'method':method},json.dumps([{'job_id':r['job_id'],'score':r['hybrid_match']} for r in results[:10]]))
+                st.success('Recommendation results saved to history.')
+
+elif page=='Skill Gap & Roadmap':
+    st.markdown('<div class="muted">INTELLIGENCE / NEXT ACTIONS</div>', unsafe_allow_html=True); st.title('Skill Gap Analyzer & Personalized Roadmap')
+    if not profile: st.info('Create your Candidate Profile first.'); st.stop()
+    options=[f"{j['role']} — {j['company']}" for j in jobs]; choice=st.selectbox('Target role',options); target=jobs[options.index(choice)]; current=set(norm(profile.get('skills_text',''))); req=set(norm(target['required_skills'])); missing=sorted(req-current); matched=sorted(req&current)
+    c1,c2,c3=st.columns(3); c1.metric('Core skill coverage',f'{round(len(matched)/max(1,len(req))*100)}%'); c2.metric('Matched skills',len(matched)); c3.metric('Skill gaps',len(missing))
+    st.write('**Matched:** '+(', '.join(matched) if matched else 'None')); st.write('**Missing:** '+(', '.join(missing) if missing else 'None — strong core fit'))
+    st.subheader('Prioritized gaps')
+    for i,s in enumerate(missing): st.write(f"{'🔴' if i<2 else '🟡' if i<4 else '🟢'} **{s.title()}** — {'High' if i<2 else 'Medium' if i<4 else 'Low'} priority")
+    st.subheader('Personalized roadmap')
+    if missing:
+        weeks=max(4,min(12,len(missing)*2+2)); roadmap=[]
+        for i,s in enumerate(missing): roadmap.append((f'Week {i*2+1}–{min(weeks,i*2+2)}',f'Learn {s.title()} and complete one small practical exercise.'))
+        roadmap += [(f'Week {weeks-1}',f'Build a {target["role"]} project using the highest-priority skills.'),(f'Week {weeks}', 'Polish resume, practise interviews and begin targeted applications.')]
+    else:
+        weeks=4
+        roadmap=[('Week 1','Review the target role requirements and strengthen weak areas.'),('Week 2','Build or improve one role-relevant project.'),('Week 3','Tailor your resume and practise technical/HR interviews.'),('Week 4','Apply to targeted opportunities and track outcomes.')]
+    for w,task in roadmap: st.write(f'**{w}:** {task}')
+    if st.button('Save skill-gap analysis to history'):
+        save_history(user['id'],'Skill Gap',{'target':target['role'],'missing':missing},'Personalized roadmap generated.')
+        st.success('Skill-gap analysis saved to history.')
+
+elif page=='Resume & JD Analyzer':
+    st.title('📄 Resume & Job Description Analyzer')
+    up=st.file_uploader('Upload resume',type=['pdf','docx','txt','md']); jd=st.text_area('Or paste a job description',height=220)
+    if up:
+        suffix=Path(up.name).suffix.lower()
+        with tempfile.NamedTemporaryFile(delete=False,suffix=suffix) as f: f.write(up.getbuffer()); path=f.name
+        resume_text=extract_text(path); st.text_area('Extracted resume text',resume_text,height=180)
+        resume_skills=jd_keywords(resume_text,skills_df); st.write('**Detected skills:** '+(', '.join(resume_skills) if resume_skills else 'None'))
+        if profile and resume_skills:
+            st.metric('Resume skill coverage',f'{round(len(set(resume_skills)&set(norm(profile.get("skills_text",""))))/max(1,len(resume_skills))*100)}%')
+    if jd:
+        jdskills=jd_keywords(jd,skills_df); st.subheader('Extracted job requirements'); st.write(' • '.join(jdskills) if jdskills else 'No indexed skills detected.')
+        if profile:
+            cur=set(norm(profile.get('skills_text',''))); gap=sorted(set(jdskills)-cur); match=sorted(set(jdskills)&cur); st.metric('JD skill match',f'{round(len(match)/max(1,len(jdskills))*100)}%'); st.write('**Matched:** '+(', '.join(match) if match else 'None')); st.write('**Missing:** '+(', '.join(gap) if gap else 'None'))
+    if st.button('Generate AI resume/JD feedback'):
+        prompt=career_prompt(profile,'Analyze the uploaded resume/JD information and give 5 concrete improvements. Do not invent facts.',{'description':jd[:8000]}); ans,note=ask(prompt); st.info(note); st.write(ans or 'Fallback: prioritize missing skills, quantified project impact, relevant keywords, and role-specific evidence.')
+
+elif page=='AI Career Assistant':
+    st.markdown('<div class="muted">AI / CAREER GUIDANCE</div>', unsafe_allow_html=True); st.title('AI Career Assistant')
+    q=st.text_area('Ask about your career',placeholder='Which role should I target first? What should I learn next?')
+    if st.button('Ask AI',type='primary') and q.strip():
+        ans,note=ask(career_prompt(profile,q)); st.caption(note); st.write(ans or 'Fallback guidance: choose the role with the highest explainable match, then work through the highest-priority skill gaps.')
+
+elif page=='Mock Interview':
+    st.markdown('<div class="muted">PRACTICE / INTERVIEW READINESS</div>', unsafe_allow_html=True); st.title('AI Mock Interview')
+    role=st.selectbox('Interview role',sorted(set(j['role'] for j in jobs))); qtype=st.selectbox('Round',['Technical','HR','Scenario']); seed={'Technical':f'Explain one important technical concept for a {role} candidate and how you would apply it.','HR':f'Why are you a good fit for a {role} position?','Scenario':f'Describe how you would troubleshoot a difficult issue relevant to a {role} role.'}[qtype]
+    st.info('Question: '+seed); answer=st.text_area('Your answer',height=180)
+    if st.button('Evaluate answer') and answer.strip():
+        ans,note=ask(career_prompt(profile,f'Evaluate this {qtype} interview answer for {role}. Score it from 0-10 for accuracy, relevance, clarity and completeness. Give specific feedback. Answer: {answer}'))
+        if ans: st.write(ans)
+        else:
+            score=min(10,max(1,round(len(answer.split())/25))); st.metric('Estimated completeness score',f'{score}/10'); st.write('Improve by using a clear structure, concrete examples and role-specific terminology.')
+        save_interview(user['id'],role,seed,answer,None,ans or 'Fallback evaluation')
+
+elif page=='Application Tracker':
+    st.markdown('<div class="muted">WORKFLOW / OUTCOMES</div>', unsafe_allow_html=True); st.title('Application Tracker'); rows=applications(user['id'])
+    if not rows: st.info('Save a recommended job to start tracking applications.')
+    statuses=['Saved','Applied','Assessment','Interview','Offer','Rejected']
+    for r in rows:
+        with st.container(border=True):
+            c1,c2,c3=st.columns([3,1,2]); c1.subheader(f"{r['role']} · {r['company']}"); c1.caption(f"{r['location']} • {r['work_mode']}"); c2.write(r['status']); new=c3.selectbox('Update status',statuses,index=statuses.index(r['status']) if r['status'] in statuses else 0,key='status_'+str(r['id']))
+            note=st.text_input('Notes',r['notes'],key='note_'+str(r['id']))
+            if st.button('Update',key='update_'+str(r['id'])): upsert_application(user['id'],r['job_id'],new,note); st.success('Updated.'); st.rerun()
+
+elif page=='Learning Hub':
+    st.title('📚 Learning & Opportunity Hub')
+    resources=[('SWAYAM','https://swayam.gov.in/','Online courses'),('Microsoft Learn','https://learn.microsoft.com/training/','Technology learning'),('Cisco Networking Academy','https://www.netacad.com/','Networking & cybersecurity'),('Apprenticeship India','https://www.apprenticeshipindia.gov.in/','Apprenticeships')]
+    for n,u,d in resources:
+        with st.container(border=True): st.subheader(n); st.caption(d); st.link_button('Open official site',u)
+
+elif page=='My History':
+    st.title('🧾 My Activity History'); rows=history(user['id'])
+    if not rows: st.info('No history yet.')
+    for r in rows:
+        with st.expander(f"{r['module']} · {r['created_at'].replace('T',' ')}"):
+            try: st.json(json.loads(r['input_json']))
+            except Exception: st.write(r['input_json'])
+            st.write(r['output_text'])
+
+elif page=='Admin Control Center':
+    if user.get('role') != 'admin':
+        st.error('Admin access required.')
+        st.stop()
+
+    DB_PATH = Path(__file__).resolve().parent / 'nsep.db'
+
+    def _admin_conn():
+        c = sqlite3.connect(DB_PATH)
+        c.row_factory = sqlite3.Row
+        return c
+
+    def _admin_tables():
+        with _admin_conn() as c:
+            return [r['name'] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").fetchall()]
+
+    def _admin_rows(table, limit=500):
+        allowed = set(_admin_tables())
+        if table not in allowed:
+            return pd.DataFrame()
+        with _admin_conn() as c:
+            rows = c.execute(f'SELECT * FROM "{table}" LIMIT ?', (limit,)).fetchall()
+        df = pd.DataFrame([dict(r) for r in rows])
+        if table == 'users':
+            df = df.drop(columns=[x for x in ['password_hash','salt'] if x in df.columns], errors='ignore')
+        return df
+
+    def _admin_query(sql):
+        cleaned = sql.strip().rstrip(';')
+        if not cleaned or not re.match(r'^(SELECT|WITH)\b', cleaned, flags=re.I):
+            raise ValueError('Only read-only SELECT / WITH queries are allowed.')
+        with _admin_conn() as c:
+            return pd.read_sql_query(cleaned, c)
+
+    st.markdown('''<div class="hero admin-hero"><div class="eyebrow">NSEP 2.0 • ADMIN</div><h1>Control Center</h1><p>Monitor platform activity, inspect stored records and understand how the career intelligence system is being used.</p></div>''', unsafe_allow_html=True)
+
+    s = admin_stats()
+    tables = _admin_tables()
+    c1,c2,c3,c4 = st.columns(4)
+    c1.metric('Registered users', s['users'])
+    c2.metric('Profiles', s['profiles'])
+    c3.metric('Applications', s['applications'])
+    c4.metric('Interview attempts', s['interviews'])
+
+    st.markdown('<div class="admin-strip"><span>●</span> Live local SQLite workspace <b>nsep.db</b><span class="admin-dot">•</span> Read-only database inspection</div>', unsafe_allow_html=True)
+
+    tab_overview, tab_users, tab_activity, tab_db = st.tabs(['Overview','User Directory','Activity Intelligence','Database Explorer'])
+
+    with tab_overview:
+        left,right = st.columns([1.15,.85], gap='large')
+        with left:
+            st.markdown('<div class="section-kicker">PLATFORM HEALTH</div>', unsafe_allow_html=True)
+            health = pd.DataFrame({
+                'Metric':['Users with profiles','Applications / user','Interviews / user'],
+                'Value':[
+                    round((s['profiles']/s['users']*100),1) if s['users'] else 0,
+                    round(s['applications']/s['users'],1) if s['users'] else 0,
+                    round(s['interviews']/s['users'],1) if s['users'] else 0
+                ]
+            })
+            fig=px.bar(health,x='Metric',y='Value',text='Value',range_y=[0,max(10,float(health['Value'].max())+2)],template='plotly_white')
+            fig.update_traces(marker_line_width=0, marker_color='#7c3aed')
+            fig.update_layout(height=330,margin=dict(l=10,r=10,t=20,b=10),paper_bgcolor='rgba(0,0,0,0)',plot_bgcolor='rgba(0,0,0,0)',font=dict(color='#172033'),xaxis_title=None,yaxis_title=None)
+            st.plotly_chart(fig,use_container_width=True,config={'displayModeBar':False})
+        with right:
+            st.markdown('<div class="section-kicker">DATA INVENTORY</div>', unsafe_allow_html=True)
+            inv=[]
+            for table in tables:
+                with _admin_conn() as c:
+                    n=c.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
+                inv.append({'Table':table,'Records':n})
+            st.dataframe(pd.DataFrame(inv),use_container_width=True,hide_index=True,height=330)
+
+        st.markdown('<div class="section-kicker">ADMIN NOTES</div>', unsafe_allow_html=True)
+        st.info('Use this workspace during the demonstration to prove that registrations, profiles, applications, interview attempts and activity history are persisted in SQLite. Password hashes and salts are intentionally hidden from the visual browser.')
+
+    with tab_users:
+        st.markdown('<div class="section-kicker">REGISTERED USERS</div>', unsafe_allow_html=True)
+        users = _admin_rows('users', 1000)
+        if users.empty:
+            st.info('No registered users yet.')
+        else:
+            q=st.text_input('Search users',placeholder='Name or email…',key='admin_user_search')
+            view=users.copy()
+            if q:
+                mask=view.astype(str).apply(lambda col: col.str.contains(q,case=False,na=False)).any(axis=1)
+                view=view[mask]
+            st.dataframe(view,use_container_width=True,hide_index=True,height=420)
+            st.caption(f'{len(view)} user record(s) shown')
+
+    with tab_activity:
+        st.markdown('<div class="section-kicker">CAREER WORKFLOW ACTIVITY</div>', unsafe_allow_html=True)
+        c1,c2=st.columns(2)
+        with _admin_conn() as c:
+            hist=pd.read_sql_query('SELECT module, COUNT(*) AS events FROM history GROUP BY module ORDER BY events DESC',c)
+            apps=pd.read_sql_query('SELECT status, COUNT(*) AS applications FROM applications GROUP BY status ORDER BY applications DESC',c)
+        with c1:
+            if hist.empty: st.info('No activity history yet.')
+            else:
+                fig=px.bar(hist,x='module',y='events',text='events',template='plotly_white')
+                fig.update_traces(marker_color='#ec4899')
+                fig.update_layout(height=340,margin=dict(l=10,r=10,t=20,b=10),paper_bgcolor='rgba(0,0,0,0)',plot_bgcolor='rgba(0,0,0,0)',xaxis_title=None,yaxis_title='Events')
+                st.plotly_chart(fig,use_container_width=True,config={'displayModeBar':False})
+        with c2:
+            if apps.empty: st.info('No applications yet.')
+            else:
+                fig=px.pie(apps,names='status',values='applications',hole=.62,template='plotly_white')
+                fig.update_layout(height=340,margin=dict(l=10,r=10,t=20,b=10),paper_bgcolor='rgba(0,0,0,0)',font=dict(color='#172033'),legend_title_text='Status')
+                st.plotly_chart(fig,use_container_width=True,config={'displayModeBar':False})
+
+        st.markdown('<div class="section-kicker">RECENT EVENTS</div>', unsafe_allow_html=True)
+        with _admin_conn() as c:
+            recent=pd.read_sql_query('''SELECT h.created_at, u.name, u.email, h.module, h.output_text FROM history h JOIN users u ON u.id=h.user_id ORDER BY h.id DESC LIMIT 50''',c)
+        if recent.empty: st.info('No events recorded yet.')
+        else: st.dataframe(recent,use_container_width=True,hide_index=True,height=360)
+
+    with tab_db:
+        st.markdown('<div class="section-kicker">SQLITE DATABASE EXPLORER</div>', unsafe_allow_html=True)
+        st.caption(f'Database file: {DB_PATH.name} • {len(tables)} application table(s)')
+        selected=st.selectbox('Select table',tables,key='admin_table_select') if tables else None
+        if selected:
+            rows=_admin_rows(selected)
+            st.dataframe(rows,use_container_width=True,hide_index=True,height=430)
+            st.caption(f'{len(rows)} record(s) loaded • Maximum 500 displayed')
+
+        with st.expander('Advanced read-only query'):
+            st.caption('For demonstration/debugging only. INSERT, UPDATE, DELETE, DROP and ALTER are blocked.')
+            sql=st.text_area('SQL',value='SELECT * FROM users LIMIT 20;',height=110,key='admin_sql')
+            if st.button('Run read-only query',type='primary',key='admin_run_sql'):
+                try:
+                    result=_admin_query(sql)
+                    if 'password_hash' in result.columns: result=result.drop(columns=['password_hash'])
+                    if 'salt' in result.columns: result=result.drop(columns=['salt'])
+                    st.dataframe(result,use_container_width=True,hide_index=True)
+                except Exception as exc:
+                    st.error(f'Query blocked or invalid: {exc}')
+
+elif page=='Settings':
+    st.title('⚙️ Settings & API')
+    st.subheader('Gemini AI')
+    if configured():
+        st.success('Gemini API is configured. AI features can use Gemini.')
+    else:
+        st.warning('Gemini API is not configured. The app will use deterministic fallback responses where available.')
+    st.markdown('''To configure Gemini locally:
+
+1. Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml`.
+2. Replace `your-key-here` with your Gemini API key.
+3. Restart Streamlit.
+
+**Never paste the real API key into `app.py` or commit `secrets.toml` to GitHub.**''')
+    st.subheader('Development data')
+    st.info('The bundled employment dataset and job listings are development/demo data. They are intended for the college prototype demonstration.')
+
+elif page=='About':
+    st.title('ℹ️ About NSEP 2.0')
+    st.markdown('''### Vision
+NSEP is an AI-assisted employment intelligence and personalized career decision-support platform.
+
+### Technical stack
+- Streamlit + custom CSS
+- Python, Pandas, NumPy, Plotly
+- Weighted, TF-IDF and hybrid recommendation
+- Gemini AI with deterministic fallback
+- SQLite database
+- PDF/DOCX/TXT parsing
+
+### Research direction
+Compare basic skill overlap, weighted ranking, semantic similarity and hybrid ranking using a labelled evaluation dataset. Report Precision, Recall, F1 and Top-K relevance only after collecting valid ground-truth data.
+
+### Responsible use
+The bundled unemployment dataset is demonstration data. Recommendations are decision support, not hiring decisions. Verify external employment information independently.''')
+
+st.markdown('---')
+st.caption('NSEP 2.0 · Team project · Replace development/demo datasets with cited real datasets before final submission.')

@@ -1,0 +1,6 @@
+{
+  "name": "EmployIQ",
+  "description": "Enterprise-grade employment intelligence, explainable career recommendation, skill-gap analysis, and AI career assistant.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

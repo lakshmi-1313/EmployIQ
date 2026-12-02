@@ -1,0 +1,72 @@
+@import "tailwindcss";
+
+@keyframes fadeSlideUp {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 16px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes radarSpin {
+  0% {
+    transform: rotate(0deg);
+  }
+  100% {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes radarPulse {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 0.82;
+  }
+}
+
+@keyframes dashFlow {
+  0% {
+    stroke-dashoffset: 240;
+  }
+  100% {
+    stroke-dashoffset: 0;
+  }
+}
+
+.animate-fade-slide-up {
+  animation: fadeSlideUp 0.6s cubic-bezier(0.16, 1, 0.3, 1) both;
+  will-change: transform, opacity;
+}
+
+.animate-radar-spin {
+  transform-origin: center;
+  animation: radarSpin 60s linear infinite;
+  will-change: transform;
+}
+
+.animate-radar-pulse {
+  animation: radarPulse 4.5s ease-in-out infinite;
+  will-change: opacity;
+}
+
+.animate-dash-flow {
+  stroke-dasharray: 8 10;
+  animation: dashFlow 9s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-fade-slide-up,
+  .animate-radar-spin,
+  .animate-radar-pulse,
+  .animate-dash-flow {
+    animation: none !important;
+    transform: none !important;
+    opacity: 1 !important;
+  }
+}

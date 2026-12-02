@@ -1,0 +1,236 @@
+/**
+ * EmployIQ – Scoped Dark Mode Overrides
+ * Scoped strictly under html[data-theme="dark"]
+ * Light mode remains identical to default Tailwind v4 styles.
+ */
+
+/* Root and Base Layout */
+html[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+html[data-theme="dark"] body {
+  background-color: #0b1120 !important;
+  color: #f1f5f9 !important;
+}
+
+html[data-theme="dark"] .min-h-screen {
+  background-color: #0b1120 !important;
+}
+
+/* Background Overrides */
+html[data-theme="dark"] .bg-slate-50,
+html[data-theme="dark"] .bg-gray-50 {
+  background-color: #0b1120 !important;
+}
+
+html[data-theme="dark"] .bg-white {
+  background-color: #0f172a !important;
+}
+
+html[data-theme="dark"] .bg-slate-100,
+html[data-theme="dark"] .bg-gray-100 {
+  background-color: #1e293b !important;
+}
+
+html[data-theme="dark"] .bg-slate-200,
+html[data-theme="dark"] .bg-gray-200 {
+  background-color: #334155 !important;
+}
+
+/* Text Color Overrides */
+html[data-theme="dark"] .text-slate-900,
+html[data-theme="dark"] .text-slate-800,
+html[data-theme="dark"] .text-gray-900,
+html[data-theme="dark"] .text-gray-800 {
+  color: #f8fafc !important;
+}
+
+html[data-theme="dark"] .text-slate-700,
+html[data-theme="dark"] .text-gray-700 {
+  color: #e2e8f0 !important;
+}
+
+html[data-theme="dark"] .text-slate-600,
+html[data-theme="dark"] .text-gray-600 {
+  color: #cbd5e1 !important;
+}
+
+html[data-theme="dark"] .text-slate-500,
+html[data-theme="dark"] .text-gray-500 {
+  color: #94a3b8 !important;
+}
+
+html[data-theme="dark"] .text-slate-400,
+html[data-theme="dark"] .text-gray-400 {
+  color: #64748b !important;
+}
+
+/* Border Overrides */
+html[data-theme="dark"] .border-slate-100,
+html[data-theme="dark"] .border-slate-200,
+html[data-theme="dark"] .border-slate-300,
+html[data-theme="dark"] .border-gray-100,
+html[data-theme="dark"] .border-gray-200,
+html[data-theme="dark"] .border-gray-300 {
+  border-color: #334155 !important;
+}
+
+/* Hover States */
+html[data-theme="dark"] .hover\:bg-slate-50:hover,
+html[data-theme="dark"] .hover\:bg-gray-50:hover {
+  background-color: #1e293b !important;
+}
+
+html[data-theme="dark"] .hover\:bg-slate-100:hover,
+html[data-theme="dark"] .hover\:bg-gray-100:hover {
+  background-color: #273549 !important;
+}
+
+html[data-theme="dark"] .hover\:bg-slate-200:hover {
+  background-color: #3b4d63 !important;
+}
+
+/* Inputs, Textareas, and Selects */
+html[data-theme="dark"] input:not([type="checkbox"]):not([type="radio"]),
+html[data-theme="dark"] textarea,
+html[data-theme="dark"] select {
+  background-color: #1e293b !important;
+  color: #f8fafc !important;
+  border-color: #334155 !important;
+}
+
+html[data-theme="dark"] input::placeholder,
+html[data-theme="dark"] textarea::placeholder {
+  color: #64748b !important;
+}
+
+html[data-theme="dark"] input:focus,
+html[data-theme="dark"] textarea:focus,
+html[data-theme="dark"] select:focus {
+  background-color: #0f172a !important;
+  border-color: #a855f7 !important;
+}
+
+/* Tables */
+html[data-theme="dark"] table {
+  background-color: #0f172a !important;
+  color: #f1f5f9 !important;
+}
+
+html[data-theme="dark"] th {
+  background-color: #1e293b !important;
+  color: #f8fafc !important;
+  border-color: #334155 !important;
+}
+
+html[data-theme="dark"] td {
+  border-color: #334155 !important;
+  color: #cbd5e1 !important;
+}
+
+/* Colored Pill Badges (Accessible High-Contrast Overrides) */
+html[data-theme="dark"] .bg-blue-50,
+html[data-theme="dark"] .bg-purple-50 {
+  background-color: rgba(88, 28, 135, 0.4) !important;
+}
+html[data-theme="dark"] .text-blue-700,
+html[data-theme="dark"] .text-blue-800,
+html[data-theme="dark"] .text-purple-700,
+html[data-theme="dark"] .text-purple-800 {
+  color: #d8b4fe !important;
+}
+html[data-theme="dark"] .border-blue-200,
+html[data-theme="dark"] .border-purple-200 {
+  border-color: #7e22ce !important;
+}
+
+html[data-theme="dark"] .bg-emerald-50,
+html[data-theme="dark"] .bg-green-50 {
+  background-color: rgba(6, 78, 59, 0.4) !important;
+}
+html[data-theme="dark"] .text-emerald-700,
+html[data-theme="dark"] .text-green-700 {
+  color: #6ee7b7 !important;
+}
+html[data-theme="dark"] .border-emerald-200,
+html[data-theme="dark"] .border-green-200 {
+  border-color: #065f46 !important;
+}
+
+html[data-theme="dark"] .bg-purple-50 {
+  background-color: rgba(88, 28, 135, 0.4) !important;
+}
+html[data-theme="dark"] .text-purple-700 {
+  color: #d8b4fe !important;
+}
+html[data-theme="dark"] .border-purple-200 {
+  border-color: #6b21a8 !important;
+}
+
+html[data-theme="dark"] .bg-amber-50,
+html[data-theme="dark"] .bg-yellow-50 {
+  background-color: rgba(120, 53, 15, 0.4) !important;
+}
+html[data-theme="dark"] .text-amber-700,
+html[data-theme="dark"] .text-yellow-700 {
+  color: #fcd34d !important;
+}
+html[data-theme="dark"] .border-amber-200,
+html[data-theme="dark"] .border-yellow-200 {
+  border-color: #92400e !important;
+}
+
+html[data-theme="dark"] .bg-red-50 {
+  background-color: rgba(127, 29, 29, 0.4) !important;
+}
+html[data-theme="dark"] .text-red-700 {
+  color: #fca5a5 !important;
+}
+html[data-theme="dark"] .border-red-200 {
+  border-color: #991b1b !important;
+}
+
+/* Pre / Code Blocks */
+html[data-theme="dark"] pre {
+  background-color: #020617 !important;
+  color: #e2e8f0 !important;
+  border-color: #1e293b !important;
+}
+
+/* Modals & Dialogs */
+html[data-theme="dark"] .fixed.inset-0.bg-slate-950\/50,
+html[data-theme="dark"] .fixed.inset-0.bg-slate-950\/60 {
+  background-color: rgba(2, 6, 23, 0.8) !important;
+}
+
+/* Header & Sticky Elements */
+html[data-theme="dark"] header {
+  background-color: #0f172a !important;
+  border-color: #334155 !important;
+}
+
+/* Nav Active / Inactive */
+html[data-theme="dark"] nav button:not(.bg-purple-600):not(.bg-blue-600) {
+  color: #cbd5e1 !important;
+}
+html[data-theme="dark"] nav button:not(.bg-purple-600):not(.bg-blue-600):hover {
+  background-color: #1e293b !important;
+  color: #f8fafc !important;
+}
+
+/* Custom Scrollbars */
+html[data-theme="dark"] ::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+html[data-theme="dark"] ::-webkit-scrollbar-track {
+  background: #0b1120;
+}
+html[data-theme="dark"] ::-webkit-scrollbar-thumb {
+  background: #334155;
+  border-radius: 4px;
+}
+html[data-theme="dark"] ::-webkit-scrollbar-thumb:hover {
+  background: #475569;
+}
