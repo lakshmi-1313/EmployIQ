@@ -6,7 +6,7 @@
 
 This contains everything you need to run your app locally.
 
-View your app in AI Studio: https://ai.studio/apps/1b826e59-0356-4e65-819e-5cccaeaa9af1
+View your app in AI Studio: [https://ai.studio/apps/1b826e59-0356-4e65-819e-5cccaeaa9af1](https://employiq.ai.studio)
 
 ## Run Locally
 
