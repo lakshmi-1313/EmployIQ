@@ -8,6 +8,8 @@ import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
 import nodemailer from 'nodemailer';
 import multer from 'multer';
 import JSZip from 'jszip';
+import bcrypt from 'bcrypt';
+import jwt from 'jsonwebtoken';
 import { DatabaseSync } from 'node:sqlite';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -57,6 +59,52 @@ async function startServer() {
       progress_data TEXT NOT NULL,
       updated_at TEXT DEFAULT CURRENT_TIMESTAMP
     );
+    CREATE TABLE IF NOT EXISTS user_roadmaps (
+      user_id TEXT NOT NULL,
+      role_key TEXT NOT NULL,
+      target_role TEXT NOT NULL,
+      detected_role TEXT NOT NULL,
+      skills_json TEXT DEFAULT '[]',
+      skill_gaps_json TEXT DEFAULT '[]',
+      tracks_json TEXT NOT NULL,
+      roadmaps_json TEXT NOT NULL,
+      source TEXT DEFAULT 'gemini',
+      updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (user_id, role_key)
+    );
+    CREATE TABLE IF NOT EXISTS jobs (
+      id TEXT PRIMARY KEY,
+      role TEXT NOT NULL,
+      company TEXT NOT NULL,
+      domain TEXT NOT NULL,
+      location TEXT NOT NULL,
+      work_mode TEXT NOT NULL,
+      min_lpa REAL NOT NULL,
+      max_lpa REAL NOT NULL,
+      required_skills_json TEXT NOT NULL,
+      preferred_skills_json TEXT NOT NULL,
+      description TEXT NOT NULL,
+      source TEXT DEFAULT 'seed',
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS applications (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      job_id TEXT DEFAULT '',
+      role TEXT NOT NULL,
+      company TEXT NOT NULL,
+      location TEXT DEFAULT '',
+      work_mode TEXT DEFAULT 'Hybrid',
+      ctc_band TEXT DEFAULT '',
+      salary_min REAL DEFAULT 0,
+      salary_max REAL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'Saved',
+      notes TEXT DEFAULT '',
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+      updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_applications_user_role_company
+      ON applications(user_id, LOWER(role), LOWER(company));
   `);
 
   try {
@@ -79,7 +127,18 @@ async function startServer() {
   }
   console.log('Connected to SQLite database (nsep.db)');
 
-  const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+  const JWT_SECRET =
+    process.env.JWT_SECRET ||
+    process.env.SESSION_SECRET ||
+    crypto.randomBytes(32).toString('hex');
+  if (!process.env.JWT_SECRET && !process.env.SESSION_SECRET) {
+    console.warn('JWT_SECRET not set in environment; using a temporary in-memory key for this run.');
+  }
+  const BCRYPT_ROUNDS = 10;
+
+  function isBcryptHash(hash: string): boolean {
+    return typeof hash === 'string' && /^\$2[aby]\$\d{2}\$/.test(hash);
+  }
 
   function hashPasswordPbkdf2(password: string, salt: string): string {
     return crypto.pbkdf2Sync(password, salt, 100000, 32, 'sha256').toString('hex');
@@ -94,16 +153,35 @@ async function startServer() {
     return crypto.timingSafeEqual(bufA, bufB);
   }
 
+  async function verifyUserPassword(
+    password: string,
+    row: { id: number; password_hash: string; salt?: string | null }
+  ): Promise<boolean> {
+    if (!row?.password_hash) return false;
+    if (isBcryptHash(row.password_hash)) {
+      return bcrypt.compare(password, row.password_hash);
+    }
+    const legacyOk = verifyPasswordPbkdf2(password, row.salt || '', row.password_hash);
+    if (legacyOk) {
+      try {
+        const upgradedHash = await bcrypt.hash(password, BCRYPT_ROUNDS);
+        sqliteDb.prepare('UPDATE users SET password_hash = ?, salt = ? WHERE id = ?').run(upgradedHash, '', row.id);
+      } catch (upgradeErr: any) {
+        console.warn('Password hash upgrade notice:', upgradeErr?.message || upgradeErr);
+      }
+    }
+    return legacyOk;
+  }
+
   // Seed default Admin account if it does not already exist
   try {
     const adminEmail = 'admin@employiq.ai';
-    const existingAdmin = sqliteDb.prepare('SELECT id, role FROM users WHERE email = ?').get(adminEmail) as
+    const existingAdmin = sqliteDb.prepare('SELECT id, role FROM users WHERE LOWER(email) = ?').get(adminEmail) as
       | { id: number; role?: string }
       | undefined;
     if (!existingAdmin) {
       const adminSeedPass = process.env.ADMIN_SEED_PASSWORD || 'Admin@123';
-      const adminSalt = crypto.randomBytes(16).toString('hex');
-      const adminHash = hashPasswordPbkdf2(adminSeedPass, adminSalt);
+      const adminHash = await bcrypt.hash(adminSeedPass, BCRYPT_ROUNDS);
       const adminUserId = 'ADM-0001';
       sqliteDb
         .prepare(
@@ -115,7 +193,7 @@ async function startServer() {
           'EmployIQ Administrator',
           adminEmail,
           adminHash,
-          adminSalt,
+          '',
           'admin',
           new Date().toISOString()
         );
@@ -128,17 +206,22 @@ async function startServer() {
   }
 
   function signAuthToken(payload: { user_id: string; email: string; role: string }): string {
-    const body = Buffer.from(
-      JSON.stringify({ ...payload, exp: Date.now() + 7 * 24 * 60 * 60 * 1000 })
-    ).toString('base64url');
-    const sig = crypto.createHmac('sha256', SESSION_SECRET).update(body).digest('base64url');
-    return `${body}.${sig}`;
+    return jwt.sign(
+      {
+        user_id: payload.user_id,
+        email: payload.email,
+        role: payload.role,
+      },
+      JWT_SECRET,
+      { algorithm: 'HS256', expiresIn: '7d' }
+    );
   }
 
   function extractTokenFromRequest(req: express.Request): string | null {
     const authHeader = req.headers.authorization;
     if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
-      return authHeader.slice(7).trim();
+      const bearer = authHeader.slice(7).trim();
+      if (bearer) return bearer;
     }
     const cookieHeader = req.headers.cookie;
     if (typeof cookieHeader === 'string' && cookieHeader.length > 0) {
@@ -148,7 +231,11 @@ async function startServer() {
         if (idx === -1) continue;
         const k = pair.slice(0, idx).trim();
         if (k === 'employiq_session') {
-          return decodeURIComponent(pair.slice(idx + 1).trim());
+          try {
+            return decodeURIComponent(pair.slice(idx + 1).trim());
+          } catch {
+            return pair.slice(idx + 1).trim();
+          }
         }
       }
     }
@@ -165,35 +252,56 @@ async function startServer() {
       token = extractTokenFromRequest(reqOrHeader as express.Request);
     }
     if (!token) return null;
-    const parts = token.split('.');
-    if (parts.length !== 2) return null;
-    const [body, sig] = parts;
-    const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(body).digest('base64url');
-    const sigBuf = Buffer.from(sig);
-    const expectedBuf = Buffer.from(expectedSig);
-    if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
-      return null;
-    }
     try {
-      const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
-      if (!parsed || typeof parsed.exp !== 'number' || parsed.exp < Date.now()) return null;
+      const decoded = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] }) as jwt.JwtPayload;
+      if (!decoded || typeof decoded !== 'object') return null;
       return {
-        user_id: String(parsed.user_id || ''),
-        email: String(parsed.email || ''),
-        role: String(parsed.role || 'candidate'),
+        user_id: String(decoded.user_id || ''),
+        email: String(decoded.email || ''),
+        role: String(decoded.role || 'candidate'),
       };
     } catch {
       return null;
     }
   }
 
-  function setSessionCookie(res: express.Response, token: string) {
-    res.cookie('employiq_session', token, {
+  function isHttpsRequest(req: express.Request): boolean {
+    const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+    return req.secure || forwardedProto === 'https';
+  }
+
+  function buildSessionCookieOptions(req: express.Request, maxAge?: number): express.CookieOptions {
+    const secure = isHttpsRequest(req);
+    const opts: Record<string, any> = {
       httpOnly: true,
-      sameSite: 'lax',
       path: '/',
-      maxAge: 7 * 24 * 60 * 60 * 1000,
-    });
+      secure,
+      sameSite: secure ? 'none' : 'lax',
+    };
+    if (secure) {
+      opts.partitioned = true;
+    }
+    if (typeof maxAge === 'number') {
+      opts.maxAge = maxAge;
+    }
+    return opts as express.CookieOptions;
+  }
+
+  function setSessionCookie(req: express.Request, res: express.Response, token: string) {
+    res.cookie('employiq_session', token, buildSessionCookieOptions(req, 7 * 24 * 60 * 60 * 1000));
+  }
+
+  function clearSessionCookie(req: express.Request, res: express.Response) {
+    res.clearCookie('employiq_session', buildSessionCookieOptions(req));
+  }
+
+  function requireAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
+    const claim = verifyAuthToken(req);
+    if (!claim || (!claim.user_id && !claim.email)) {
+      return res.status(401).json({ success: false, error: 'Authentication required.' });
+    }
+    (req as any).authUser = claim;
+    next();
   }
 
   // Health and configuration check
@@ -1982,9 +2090,9 @@ STRICT FIELD RULES:
   app.post('/api/resume/parse', upload.any(), handleResumeParse);
 
   // ============================================================================
-  // AUTHENTICATION ROUTES (SQLite)
+  // AUTHENTICATION ROUTES (SQLite + bcrypt + JWT + HttpOnly Cookie)
   // ============================================================================
-  app.post('/api/auth/register', async (req, res) => {
+  const handleSignup = async (req: express.Request, res: express.Response) => {
     try {
       const rawName = req.body?.full_name ?? req.body?.name;
       const rawEmail = req.body?.email;
@@ -2012,16 +2120,15 @@ STRICT FIELD RULES:
         return res.status(400).json({ success: false, error: 'Password must contain at least 8 characters.' });
       }
 
-      const existingSqlite = sqliteDb.prepare('SELECT id FROM users WHERE email = ?').get(email);
+      const existingSqlite = sqliteDb.prepare('SELECT id FROM users WHERE LOWER(email) = ?').get(email);
       if (existingSqlite) {
         return res.status(409).json({
           success: false,
-          error: 'An account with this email address already exists.',
+          error: 'An account with this email already exists. Please log in instead.',
         });
       }
 
-      const salt = crypto.randomBytes(16).toString('hex');
-      const passwordHash = hashPasswordPbkdf2(rawPassword, salt);
+      const passwordHash = await bcrypt.hash(rawPassword, BCRYPT_ROUNDS);
       const userId = `USR-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
       const role = 'candidate';
       const createdAt = new Date();
@@ -2030,10 +2137,10 @@ STRICT FIELD RULES:
         .prepare(
           'INSERT INTO users (user_id, name, full_name, email, password_hash, salt, role, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
         )
-        .run(userId, fullName, fullName, email, passwordHash, salt, role, createdAt.toISOString());
+        .run(userId, fullName, fullName, email, passwordHash, '', role, createdAt.toISOString());
 
       const token = signAuthToken({ user_id: userId, email, role });
-      setSessionCookie(res, token);
+      setSessionCookie(req, res, token);
       return res.status(201).json({
         success: true,
         storage: 'sqlite',
@@ -2049,10 +2156,22 @@ STRICT FIELD RULES:
         },
       });
     } catch (err: any) {
+      if (
+        err?.code === 'SQLITE_CONSTRAINT_UNIQUE' ||
+        (typeof err?.message === 'string' && err.message.includes('UNIQUE constraint failed'))
+      ) {
+        return res.status(409).json({
+          success: false,
+          error: 'An account with this email already exists. Please log in instead.',
+        });
+      }
       console.error('Register error:', err?.message || err);
       return res.status(500).json({ success: false, error: 'Failed to register account.' });
     }
-  });
+  };
+
+  app.post('/api/auth/signup', handleSignup);
+  app.post('/api/auth/register', handleSignup);
 
   app.post('/api/auth/login', async (req, res) => {
     try {
@@ -2068,24 +2187,72 @@ STRICT FIELD RULES:
         return res.status(400).json({ success: false, error: 'Please enter both email and password.' });
       }
 
-      const row: any = sqliteDb.prepare('SELECT * FROM users WHERE email = ?').get(email);
-      if (!row || !verifyPasswordPbkdf2(rawPassword, row.salt, row.password_hash)) {
+      const row: any = sqliteDb.prepare('SELECT * FROM users WHERE LOWER(email) = ?').get(email);
+      const passwordOk = row ? await verifyUserPassword(rawPassword, row) : false;
+      if (!row || !passwordOk) {
         return res.status(401).json({ success: false, error: 'Invalid email or password.' });
       }
 
       const resolvedUserId = row.user_id || `USR-${row.id}`;
       const resolvedName = row.full_name || row.name || 'Candidate';
+      const resolvedRole = row.role || 'candidate';
       const token = signAuthToken({
         user_id: resolvedUserId,
         email: row.email,
-        role: row.role || 'candidate',
+        role: resolvedRole,
       });
-      setSessionCookie(res, token);
+      setSessionCookie(req, res, token);
 
       return res.json({
         success: true,
         storage: 'sqlite',
         token,
+        user: {
+          id: resolvedUserId,
+          user_id: resolvedUserId,
+          name: resolvedName,
+          full_name: resolvedName,
+          email: row.email,
+          role: resolvedRole,
+          joinedAt: row.created_at
+            ? String(row.created_at).slice(0, 10)
+            : new Date().toISOString().slice(0, 10),
+        },
+      });
+    } catch (err: any) {
+      console.error('Login error:', err?.message || err);
+      return res.status(500).json({ success: false, error: 'Authentication service error.' });
+    }
+  });
+
+  app.get('/api/auth/me', requireAuth, (req, res) => {
+    try {
+      const authUser = (req as any).authUser as { user_id: string; email: string; role: string };
+      const row = sqliteDb
+        .prepare(
+          'SELECT id, user_id, name, full_name, email, role, created_at FROM users WHERE user_id = ? OR LOWER(email) = ? LIMIT 1'
+        )
+        .get(authUser.user_id, authUser.email.toLowerCase()) as
+        | {
+            id: number;
+            user_id: string | null;
+            name: string;
+            full_name: string | null;
+            email: string;
+            role: string | null;
+            created_at: string | null;
+          }
+        | undefined;
+
+      if (!row) {
+        clearSessionCookie(req, res);
+        return res.status(401).json({ success: false, error: 'Session user not found.' });
+      }
+
+      const resolvedUserId = row.user_id || `USR-${row.id}`;
+      const resolvedName = row.full_name || row.name || 'Candidate';
+      return res.json({
+        success: true,
         user: {
           id: resolvedUserId,
           user_id: resolvedUserId,
@@ -2099,13 +2266,13 @@ STRICT FIELD RULES:
         },
       });
     } catch (err: any) {
-      console.error('Login error:', err?.message || err);
-      return res.status(500).json({ success: false, error: 'Authentication service error.' });
+      console.error('Auth me error:', err?.message || err);
+      return res.status(500).json({ success: false, error: 'Failed to verify session.' });
     }
   });
 
-  app.post('/api/auth/logout', (_req, res) => {
-    res.clearCookie('employiq_session', { path: '/' });
+  app.post('/api/auth/logout', (req, res) => {
+    clearSessionCookie(req, res);
     res.json({ success: true });
   });
 
@@ -2216,6 +2383,1833 @@ STRICT FIELD RULES:
     } catch (err: any) {
       console.error('Save progress error:', err?.message || err);
       return res.status(500).json({ success: false, error: 'Failed to save progress.' });
+    }
+  });
+
+  // ============================================================================
+  // DYNAMIC ROLE-SPECIFIC LEARNING ROADMAP ROUTES (SQLite + Gemini Interactions)
+  // ============================================================================
+  function normalizeRoleKey(role: string): string {
+    return role
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'sde';
+  }
+
+  function cleanRoadmapText(val: unknown, fallback = ''): string {
+    if (typeof val !== 'string') return fallback;
+    const cleaned = cleanMarkdownText(val);
+    return cleaned.length > 0 ? cleaned : fallback;
+  }
+
+  function cleanNotPresent(val: unknown): string {
+    if (typeof val !== 'string') return '';
+    const trimmed = val.trim();
+    if (!trimmed || trimmed.toLowerCase().includes('not present')) return '';
+    return trimmed;
+  }
+
+  function detectTargetRoleFromProfileAndResume(
+    profile: any,
+    resumeText: string
+  ): string {
+    const skills = Array.isArray(profile?.skills)
+      ? profile.skills.filter((s: any) => typeof s === 'string').join(' ')
+      : '';
+    const projects = Array.isArray(profile?.projects)
+      ? profile.projects.filter((p: any) => typeof p === 'string').join(' ')
+      : '';
+    const certs = Array.isArray(profile?.certifications)
+      ? profile.certifications.filter((c: any) => typeof c === 'string').join(' ')
+      : '';
+    const field = cleanNotPresent(profile?.field);
+    const interests = cleanNotPresent(profile?.interests);
+
+    const combined = `${interests} ${field} ${skills} ${projects} ${certs} ${resumeText || ''}`.toLowerCase();
+    if (!combined.trim()) return 'Software Development Engineer (SDE)';
+
+    // Priority keyword scoring across primary engineering/tech career roles
+    const roleSignals: Array<{ role: string; keywords: Array<{ term: string; weight: number }> }> = [
+      {
+        role: 'Cybersecurity Analyst',
+        keywords: [
+          { term: 'cybersecurity', weight: 6 },
+          { term: 'cyber security', weight: 6 },
+          { term: 'infosec', weight: 5 },
+          { term: 'information security', weight: 5 },
+          { term: 'soc analyst', weight: 6 },
+          { term: 'siem', weight: 5 },
+          { term: 'owasp', weight: 5 },
+          { term: 'penetration testing', weight: 5 },
+          { term: 'pentest', weight: 5 },
+          { term: 'ethical hacking', weight: 5 },
+          { term: 'kali linux', weight: 4 },
+          { term: 'wireshark', weight: 4 },
+          { term: 'burp suite', weight: 4 },
+          { term: 'metasploit', weight: 4 },
+          { term: 'nessus', weight: 4 },
+          { term: 'splunk', weight: 3 },
+          { term: 'firewall', weight: 3 },
+          { term: 'incident response', weight: 5 },
+          { term: 'threat hunting', weight: 5 },
+          { term: 'cryptography', weight: 3 },
+          { term: 'vulnerability assessment', weight: 5 },
+          { term: 'comptia security', weight: 5 },
+          { term: 'ceh', weight: 4 },
+          { term: 'nmap', weight: 4 },
+          { term: 'network security', weight: 5 },
+        ],
+      },
+      {
+        role: 'AI/ML Engineer',
+        keywords: [
+          { term: 'machine learning', weight: 6 },
+          { term: 'deep learning', weight: 6 },
+          { term: 'artificial intelligence', weight: 5 },
+          { term: 'ai/ml', weight: 6 },
+          { term: 'ml engineer', weight: 6 },
+          { term: 'pytorch', weight: 5 },
+          { term: 'tensorflow', weight: 5 },
+          { term: 'keras', weight: 4 },
+          { term: 'transformers', weight: 5 },
+          { term: 'huggingface', weight: 5 },
+          { term: 'hugging face', weight: 5 },
+          { term: 'langchain', weight: 5 },
+          { term: 'llm', weight: 5 },
+          { term: 'large language model', weight: 5 },
+          { term: 'computer vision', weight: 5 },
+          { term: 'opencv', weight: 4 },
+          { term: 'nlp', weight: 5 },
+          { term: 'natural language processing', weight: 5 },
+          { term: 'mlops', weight: 5 },
+          { term: 'scikit-learn', weight: 4 },
+          { term: 'sklearn', weight: 4 },
+          { term: 'rag', weight: 3 },
+          { term: 'fine-tuning', weight: 4 },
+          { term: 'neural network', weight: 4 },
+        ],
+      },
+      {
+        role: 'Data Scientist',
+        keywords: [
+          { term: 'data science', weight: 6 },
+          { term: 'data scientist', weight: 6 },
+          { term: 'statistical modeling', weight: 5 },
+          { term: 'hypothesis testing', weight: 4 },
+          { term: 'a/b testing', weight: 4 },
+          { term: 'pandas', weight: 3 },
+          { term: 'numpy', weight: 3 },
+          { term: 'scipy', weight: 4 },
+          { term: 'xgboost', weight: 4 },
+          { term: 'feature engineering', weight: 5 },
+          { term: 'time series', weight: 4 },
+          { term: 'bayesian', weight: 4 },
+          { term: 'regression', weight: 3 },
+          { term: 'jupyter', weight: 2 },
+        ],
+      },
+      {
+        role: 'Data Analyst',
+        keywords: [
+          { term: 'data analyst', weight: 6 },
+          { term: 'data analytics', weight: 6 },
+          { term: 'power bi', weight: 5 },
+          { term: 'tableau', weight: 5 },
+          { term: 'excel', weight: 2 },
+          { term: 'looker', weight: 4 },
+          { term: 'business intelligence', weight: 5 },
+          { term: 'etl', weight: 3 },
+          { term: 'data visualization', weight: 4 },
+          { term: 'kpi', weight: 2 },
+        ],
+      },
+      {
+        role: 'Cloud/DevOps Engineer',
+        keywords: [
+          { term: 'devops', weight: 6 },
+          { term: 'site reliability', weight: 6 },
+          { term: 'sre', weight: 5 },
+          { term: 'cloud engineer', weight: 6 },
+          { term: 'terraform', weight: 5 },
+          { term: 'ansible', weight: 5 },
+          { term: 'kubernetes', weight: 5 },
+          { term: 'k8s', weight: 4 },
+          { term: 'jenkins', weight: 4 },
+          { term: 'github actions', weight: 3 },
+          { term: 'argocd', weight: 5 },
+          { term: 'helm', weight: 4 },
+          { term: 'prometheus', weight: 4 },
+          { term: 'grafana', weight: 4 },
+          { term: 'infrastructure as code', weight: 5 },
+          { term: 'aws solutions architect', weight: 5 },
+          { term: 'ci/cd', weight: 3 },
+        ],
+      },
+      {
+        role: 'Java Backend Engineer',
+        keywords: [
+          { term: 'java backend', weight: 6 },
+          { term: 'spring boot', weight: 6 },
+          { term: 'springboot', weight: 6 },
+          { term: 'spring framework', weight: 5 },
+          { term: 'hibernate', weight: 5 },
+          { term: 'jpa', weight: 4 },
+          { term: 'maven', weight: 3 },
+          { term: 'gradle', weight: 3 },
+          { term: 'microservices', weight: 2 },
+          { term: 'core java', weight: 4 },
+          { term: 'junit', weight: 3 },
+          { term: 'jakarta ee', weight: 4 },
+        ],
+      },
+      {
+        role: 'Mobile App Developer',
+        keywords: [
+          { term: 'android developer', weight: 6 },
+          { term: 'ios developer', weight: 6 },
+          { term: 'flutter', weight: 6 },
+          { term: 'react native', weight: 6 },
+          { term: 'kotlin', weight: 5 },
+          { term: 'swift', weight: 5 },
+          { term: 'swiftui', weight: 5 },
+          { term: 'jetpack compose', weight: 5 },
+          { term: 'mobile app', weight: 4 },
+          { term: 'dart', weight: 4 },
+        ],
+      },
+      {
+        role: 'QA / Automation Engineer',
+        keywords: [
+          { term: 'qa engineer', weight: 6 },
+          { term: 'sdet', weight: 6 },
+          { term: 'selenium', weight: 5 },
+          { term: 'playwright', weight: 4 },
+          { term: 'cypress', weight: 4 },
+          { term: 'appium', weight: 5 },
+          { term: 'test automation', weight: 5 },
+          { term: 'testng', weight: 4 },
+          { term: 'manual testing', weight: 4 },
+          { term: 'jmeter', weight: 4 },
+        ],
+      },
+      {
+        role: 'Frontend Engineer',
+        keywords: [
+          { term: 'frontend developer', weight: 6 },
+          { term: 'frontend engineer', weight: 6 },
+          { term: 'ui engineer', weight: 5 },
+          { term: 'react', weight: 2 },
+          { term: 'next.js', weight: 3 },
+          { term: 'vue', weight: 3 },
+          { term: 'angular', weight: 3 },
+          { term: 'tailwind', weight: 2 },
+          { term: 'figma', weight: 2 },
+          { term: 'accessibility', weight: 3 },
+          { term: 'css', weight: 2 },
+        ],
+      },
+      {
+        role: 'Full-Stack Developer',
+        keywords: [
+          { term: 'full-stack', weight: 6 },
+          { term: 'full stack', weight: 6 },
+          { term: 'fullstack', weight: 6 },
+          { term: 'mern', weight: 6 },
+          { term: 'mean stack', weight: 5 },
+          { term: 'node.js', weight: 2 },
+          { term: 'express', weight: 2 },
+          { term: 'mongodb', weight: 2 },
+          { term: 'react', weight: 1 },
+          { term: 'typescript', weight: 1 },
+        ],
+      },
+      {
+        role: 'Backend Engineer',
+        keywords: [
+          { term: 'backend developer', weight: 6 },
+          { term: 'backend engineer', weight: 6 },
+          { term: 'fastapi', weight: 4 },
+          { term: 'django', weight: 4 },
+          { term: 'flask', weight: 3 },
+          { term: 'golang', weight: 4 },
+          { term: 'graphql', weight: 3 },
+          { term: 'rest api', weight: 2 },
+          { term: 'postgresql', weight: 2 },
+          { term: 'redis', weight: 2 },
+        ],
+      },
+    ];
+
+    let bestRole = 'Software Development Engineer (SDE)';
+    let bestScore = 0;
+
+    for (const candidate of roleSignals) {
+      let score = 0;
+      for (const kw of candidate.keywords) {
+        const escaped = kw.term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const regex = new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, 'i');
+        if (regex.test(combined)) {
+          score += kw.weight;
+          // Extra boost if explicitly mentioned in Candidate Profile interests/field
+          if (interests && regex.test(interests)) score += 3;
+          if (field && regex.test(field)) score += 2;
+        }
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestRole = candidate.role;
+      }
+    }
+
+    // If Candidate Profile specifies an explicit interest role when scores are weak, honor it
+    if (bestScore < 4 && interests.length >= 3 && interests.length <= 60) {
+      return interests;
+    }
+
+    return bestScore >= 4 ? bestRole : 'Software Development Engineer (SDE)';
+  }
+
+  const ROADMAP_TRACK_SCHEMA = {
+    type: 'object',
+    properties: {
+      title: { type: 'string' },
+      subtitle: { type: 'string' },
+      badge: { type: 'string' },
+      idealFor: { type: 'string' },
+      weeklyCommitment: { type: 'string' },
+      targetPackage: { type: 'string' },
+      overview: { type: 'string' },
+      topicsSummary: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            category: { type: 'string' },
+            weeks: { type: 'string' },
+            description: { type: 'string' },
+            keySkills: { type: 'array', items: { type: 'string' } },
+          },
+          required: ['category', 'weeks', 'description', 'keySkills'],
+        },
+      },
+      expectedDeliverables: { type: 'array', items: { type: 'string' } },
+      outcomes: { type: 'array', items: { type: 'string' } },
+      milestones: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            week: { type: 'string' },
+            phase: { type: 'string' },
+            title: { type: 'string' },
+            description: { type: 'string' },
+            category: { type: 'string' },
+            deliverables: { type: 'array', items: { type: 'string' } },
+          },
+          required: ['week', 'phase', 'title', 'description', 'category', 'deliverables'],
+        },
+      },
+    },
+    required: [
+      'title',
+      'subtitle',
+      'badge',
+      'idealFor',
+      'weeklyCommitment',
+      'targetPackage',
+      'overview',
+      'topicsSummary',
+      'expectedDeliverables',
+      'outcomes',
+      'milestones',
+    ],
+  };
+
+  const ROADMAP_BUNDLE_SCHEMA = {
+    type: 'object',
+    properties: {
+      detectedRole: { type: 'string' },
+      skillGaps: { type: 'array', items: { type: 'string' } },
+      track6: ROADMAP_TRACK_SCHEMA,
+      track12: ROADMAP_TRACK_SCHEMA,
+      track18: ROADMAP_TRACK_SCHEMA,
+    },
+    required: ['detectedRole', 'skillGaps', 'track6', 'track12', 'track18'],
+  };
+
+  function normalizeGeneratedTrack(
+    duration: 6 | 12 | 18,
+    rawTrack: any,
+    resolvedRole: string
+  ) {
+    const defaultMeta: Record<6 | 12 | 18, { badge: string; badgeColor: string; difficulty: string; weekly: string }> = {
+      6: {
+        badge: 'Fast-Track Sprint',
+        badgeColor: 'bg-amber-100 text-amber-800 border-amber-300',
+        difficulty: 'Intensive Sprint',
+        weekly: '25 – 30 hrs / week',
+      },
+      12: {
+        badge: 'Most Popular / Recommended',
+        badgeColor: 'bg-purple-100 text-purple-800 border-purple-300',
+        difficulty: 'Balanced Core',
+        weekly: '15 – 20 hrs / week',
+      },
+      18: {
+        badge: 'Deep-Dive Mastery',
+        badgeColor: 'bg-purple-100 text-purple-800 border-purple-300',
+        difficulty: 'Deep-Dive Mastery',
+        weekly: '10 – 15 hrs / week (Long-Term Mastery)',
+      },
+    };
+    const meta = defaultMeta[duration];
+    const topicsSummary = Array.isArray(rawTrack?.topicsSummary)
+      ? rawTrack.topicsSummary.slice(0, 6).map((t: any, idx: number) => ({
+          category: cleanRoadmapText(t?.category, `Module ${idx + 1}`),
+          weeks: cleanRoadmapText(t?.weeks, `Week ${idx + 1}`),
+          description: cleanRoadmapText(t?.description, `Core ${resolvedRole} competencies.`),
+          keySkills: Array.isArray(t?.keySkills)
+            ? t.keySkills.map((s: any) => cleanRoadmapText(s)).filter(Boolean).slice(0, 6)
+            : [],
+        }))
+      : [];
+
+    const rawMilestones = Array.isArray(rawTrack?.milestones) ? rawTrack.milestones : [];
+    const milestones = rawMilestones.slice(0, duration).map((m: any, idx: number) => ({
+      id: `MILE-${duration}W-${String(idx + 1).padStart(2, '0')}`,
+      week: cleanRoadmapText(m?.week, `Week ${idx + 1}`),
+      phase: cleanRoadmapText(m?.phase, `Phase ${Math.floor(idx / Math.max(1, Math.ceil(duration / 3))) + 1}`),
+      title: cleanRoadmapText(m?.title, `${resolvedRole} Milestone ${idx + 1}`),
+      description: cleanRoadmapText(m?.description, `Build practical ${resolvedRole} mastery.`),
+      status: 'Not Started' as const,
+      category: cleanRoadmapText(m?.category, resolvedRole),
+      deliverables: Array.isArray(m?.deliverables)
+        ? m.deliverables.map((d: any) => cleanRoadmapText(d)).filter(Boolean).slice(0, 4)
+        : [],
+    }));
+
+    const track = {
+      durationWeeks: duration,
+      title: cleanRoadmapText(rawTrack?.title, `${duration}-Week ${resolvedRole} Track`),
+      subtitle: cleanRoadmapText(rawTrack?.subtitle, `Tailored ${duration}-week placement roadmap for ${resolvedRole}.`),
+      badge: cleanRoadmapText(rawTrack?.badge, meta.badge),
+      badgeColor: meta.badgeColor,
+      idealFor: cleanRoadmapText(rawTrack?.idealFor, `Candidates preparing for ${resolvedRole} roles.`),
+      weeklyCommitment: cleanRoadmapText(rawTrack?.weeklyCommitment, meta.weekly),
+      targetPackage: cleanRoadmapText(rawTrack?.targetPackage, `Role-aligned (${resolvedRole})`),
+      difficulty: meta.difficulty,
+      overview: cleanRoadmapText(rawTrack?.overview, `Structured ${duration}-week roadmap targeting ${resolvedRole}.`),
+      topicsSummary,
+      expectedDeliverables: Array.isArray(rawTrack?.expectedDeliverables)
+        ? rawTrack.expectedDeliverables.map((d: any) => cleanRoadmapText(d)).filter(Boolean).slice(0, 6)
+        : [],
+      outcomes: Array.isArray(rawTrack?.outcomes)
+        ? rawTrack.outcomes.map((o: any) => cleanRoadmapText(o)).filter(Boolean).slice(0, 4)
+        : [],
+    };
+
+    return { track, milestones };
+  }
+
+  function resolveRoadmapUserId(req: express.Request): string {
+    const authClaim = verifyAuthToken(req);
+    if (authClaim?.user_id) return authClaim.user_id;
+    if (authClaim?.email) return authClaim.email.toLowerCase();
+    return 'guest';
+  }
+
+  app.get('/api/roadmap', (req, res) => {
+    try {
+      const userId = resolveRoadmapUserId(req);
+      const requestedRole =
+        typeof req.query?.targetRole === 'string' ? req.query.targetRole.trim() : '';
+
+      let row: any;
+      if (requestedRole) {
+        row = sqliteDb
+          .prepare('SELECT * FROM user_roadmaps WHERE user_id = ? AND role_key = ? LIMIT 1')
+          .get(userId, normalizeRoleKey(requestedRole));
+      } else {
+        row = sqliteDb
+          .prepare('SELECT * FROM user_roadmaps WHERE user_id = ? ORDER BY updated_at DESC LIMIT 1')
+          .get(userId);
+      }
+
+      if (!row) {
+        return res.json({ success: true, found: false });
+      }
+
+      return res.json({
+        success: true,
+        found: true,
+        cached: true,
+        targetRole: row.target_role,
+        detectedRole: row.detected_role,
+        skillGaps: JSON.parse(row.skill_gaps_json || '[]'),
+        tracks: JSON.parse(row.tracks_json),
+        roadmaps: JSON.parse(row.roadmaps_json),
+        source: row.source || 'gemini',
+        updated_at: row.updated_at,
+      });
+    } catch (err: any) {
+      console.error('Get roadmap error:', err?.message || err);
+      return res.status(500).json({ success: false, error: 'Failed to retrieve cached roadmap.' });
+    }
+  });
+
+  app.delete('/api/roadmap', (req, res) => {
+    try {
+      const userId = resolveRoadmapUserId(req);
+      const requestedRole =
+        typeof req.query?.targetRole === 'string' ? req.query.targetRole.trim() : '';
+
+      if (requestedRole) {
+        sqliteDb
+          .prepare('DELETE FROM user_roadmaps WHERE user_id = ? AND role_key = ?')
+          .run(userId, normalizeRoleKey(requestedRole));
+      } else {
+        sqliteDb.prepare('DELETE FROM user_roadmaps WHERE user_id = ?').run(userId);
+      }
+
+      return res.json({ success: true, cleared: true });
+    } catch (err: any) {
+      console.error('Delete roadmap cache error:', err?.message || err);
+      return res.status(500).json({ success: false, error: 'Failed to clear cached roadmap.' });
+    }
+  });
+
+  app.post('/api/roadmap/generate', async (req, res) => {
+    try {
+      const userId = resolveRoadmapUserId(req);
+      const profile = req.body?.profile && typeof req.body.profile === 'object' ? req.body.profile : {};
+      const resumeText =
+        typeof req.body?.resumeText === 'string' ? req.body.resumeText.slice(0, 6000) : '';
+      const explicitRole =
+        typeof req.body?.targetRole === 'string' ? req.body.targetRole.trim().slice(0, 80) : '';
+      const forceRegenerate = Boolean(req.body?.forceRegenerate);
+      const clearPrevious = Boolean(req.body?.clearPrevious);
+      const providedMissingSkills: string[] = Array.isArray(req.body?.missingSkills)
+        ? req.body.missingSkills.filter((s: any) => typeof s === 'string').slice(0, 15)
+        : [];
+      const existingSkills: string[] = Array.isArray(profile?.skills)
+        ? profile.skills.filter((s: any) => typeof s === 'string').slice(0, 30)
+        : [];
+
+      const detectedRole = detectTargetRoleFromProfileAndResume(profile, resumeText);
+      const targetRole = explicitRole || detectedRole;
+      const roleKey = normalizeRoleKey(targetRole);
+
+      if (clearPrevious || forceRegenerate) {
+        if (clearPrevious) {
+          sqliteDb.prepare('DELETE FROM user_roadmaps WHERE user_id = ?').run(userId);
+        } else {
+          sqliteDb
+            .prepare('DELETE FROM user_roadmaps WHERE user_id = ? AND role_key = ?')
+            .run(userId, roleKey);
+        }
+      }
+
+      if (!forceRegenerate && !clearPrevious) {
+        const cached = sqliteDb
+          .prepare('SELECT * FROM user_roadmaps WHERE user_id = ? AND role_key = ? LIMIT 1')
+          .get(userId, roleKey) as any;
+
+        if (cached) {
+          return res.json({
+            success: true,
+            cached: true,
+            targetRole: cached.target_role,
+            detectedRole: cached.detected_role,
+            skillGaps: JSON.parse(cached.skill_gaps_json || '[]'),
+            tracks: JSON.parse(cached.tracks_json),
+            roadmaps: JSON.parse(cached.roadmaps_json),
+            source: cached.source || 'gemini',
+            updated_at: cached.updated_at,
+          });
+        }
+      }
+
+      if (!process.env.GEMINI_API_KEY) {
+        return res.status(503).json({
+          success: false,
+          error:
+            'GEMINI_API_KEY is not configured. Please add it in Settings > Secrets to generate personalized role roadmaps.',
+        });
+      }
+
+      const candidateSummary = [
+        `Target Role: ${targetRole}`,
+        explicitRole ? `Auto-Detected Role from Resume/Profile: ${detectedRole}` : '',
+        `Education: ${cleanNotPresent(profile?.education) || 'Not specified'}`,
+        `Major / Field: ${cleanNotPresent(profile?.field) || 'Not specified'}`,
+        `Career Interests: ${cleanNotPresent(profile?.interests) || 'Not specified'}`,
+        `Experience Level: ${cleanNotPresent(profile?.experience) || 'Entry / Freshman'}`,
+        `Existing Verified Skills: ${existingSkills.length > 0 ? existingSkills.join(', ') : 'None listed yet'}`,
+        `Known Skill Gaps: ${providedMissingSkills.length > 0 ? providedMissingSkills.join(', ') : 'Infer key industry gaps for this role'}`,
+        Array.isArray(profile?.projects) && profile.projects.length > 0
+          ? `Candidate Projects: ${profile.projects.slice(0, 6).join('; ')}`
+          : '',
+        resumeText.trim().length >= 30
+          ? `Resume Excerpt:\n${resumeText.trim().slice(0, 2000)}`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const prompt = `Generate a complete, role-specific placement preparation roadmap bundle for the target role "${targetRole}" with three duration tracks:
+1. track6: EXACTLY 6 weekly milestones (Week 1 to Week 6), 3 topicsSummary modules.
+2. track12: EXACTLY 12 weekly milestones (Week 1 to Week 12), 4 to 6 topicsSummary modules.
+3. track18: EXACTLY 18 weekly milestones (Week 1 to Week 18), 6 topicsSummary modules.
+
+CRITICAL DOMAIN ACCURACY & CONCISENESS:
+- Every single track title, subtitle, targetPackage label, overview, topicsSummary module (category, weeks, description, keySkills), expectedDeliverables, outcomes, and milestone (title, description, category, deliverables) MUST be genuinely tailored to "${targetRole}" (NEVER mention generic SDE phases like "Database Engineering", "Web Stack & Caching", or "Over 90 LeetCode problems" unless the target role is actually SDE!).
+- For example:
+  - AI/ML Engineer: Python, Math/Stats, Scikit-learn, Deep Learning, PyTorch/TensorFlow, Transformers/LLMs, RAG, MLOps, Model Evaluation.
+  - Cybersecurity Analyst: Networking, Linux, TCP/IP, OWASP Top 10, SIEM (Splunk/ELK), SOC workflows, Vulnerability Assessment, Pen-Testing (Burp Suite/Nmap), Incident Response.
+  - Data Scientist: Python/R, Statistics, SQL Analytics, Feature Engineering, ML Modeling, A/B Testing, MLOps, Executive Storytelling.
+  - Java Backend Engineer: Core Java, JVM internals, Spring Boot, JPA/Hibernate, SQL Tuning, Microservices, Kafka, Docker/K8s, System Design.
+  - Cloud/DevOps Engineer: Linux, Networking, Docker, Kubernetes, Terraform/IaC, CI/CD, AWS/GCP/Azure, Prometheus/Grafana, SRE.
+- Build directly upon the candidate's existing skills while prioritizing closing their missing skills/gaps.
+- Format targetPackage cleanly with realistic Indian placement LPA range + role titles (e.g., "8 – 18 LPA (AI/ML Engineers & Data Analysts)" or "6 – 16 LPA (SOC Analysts & Security Engineers)").
+- Keep weeklyCommitment realistic: 6W = "25 – 30 hrs / week", 12W = "15 – 20 hrs / week", 18W = "10 – 15 hrs / week".
+- Keep each description crisp (1 concise sentence) and 2 concise deliverables per milestone for fast response generation.
+- Provide 3 to 5 crisp items in expectedDeliverables and 3 items in outcomes per track, and 4 to 5 keySkills per topicsSummary module.
+- Plain clean text only in all fields (no markdown #, **, or emojis).
+- Set detectedRole to "${explicitRole ? explicitRole : detectedRole}".
+
+CANDIDATE CONTEXT:
+${candidateSummary}`;
+
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        input: prompt,
+        system_instruction:
+          'You are a Principal Technical Curriculum Architect designing hyper-specific, concise career preparation roadmaps tailored to exact job roles and candidate resume skill gaps. Return valid JSON matching the provided schema with zero markdown artifacts and zero emojis.',
+        generation_config: { thinking_level: 'minimal' },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: ROADMAP_BUNDLE_SCHEMA,
+        },
+        store: false,
+      });
+
+      const rawJson = interaction.output_text?.trim();
+      if (!rawJson) {
+        return res.status(502).json({
+          success: false,
+          error: 'Empty roadmap response received from AI model. Please try again.',
+        });
+      }
+
+      const parsed = JSON.parse(rawJson.replace(/^```json\s*|\s*```$/g, '').trim());
+      const finalRole = explicitRole || cleanRoadmapText(parsed?.detectedRole, targetRole);
+      const finalRoleKey = normalizeRoleKey(finalRole);
+      const skillGaps: string[] = Array.isArray(parsed?.skillGaps)
+        ? parsed.skillGaps.map((s: any) => cleanRoadmapText(s)).filter(Boolean).slice(0, 12)
+        : providedMissingSkills;
+
+      const t6 = normalizeGeneratedTrack(6, parsed?.track6, finalRole);
+      const t12 = normalizeGeneratedTrack(12, parsed?.track12, finalRole);
+      const t18 = normalizeGeneratedTrack(18, parsed?.track18, finalRole);
+
+      const tracks = { 6: t6.track, 12: t12.track, 18: t18.track };
+      const roadmaps = { 6: t6.milestones, 12: t12.milestones, 18: t18.milestones };
+      const nowIso = new Date().toISOString();
+
+      sqliteDb
+        .prepare(
+          `INSERT INTO user_roadmaps (user_id, role_key, target_role, detected_role, skills_json, skill_gaps_json, tracks_json, roadmaps_json, source, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(user_id, role_key) DO UPDATE SET
+             target_role = excluded.target_role,
+             detected_role = excluded.detected_role,
+             skills_json = excluded.skills_json,
+             skill_gaps_json = excluded.skill_gaps_json,
+             tracks_json = excluded.tracks_json,
+             roadmaps_json = excluded.roadmaps_json,
+             source = excluded.source,
+             updated_at = excluded.updated_at`
+        )
+        .run(
+          userId,
+          finalRoleKey,
+          finalRole,
+          detectedRole,
+          JSON.stringify(existingSkills),
+          JSON.stringify(skillGaps),
+          JSON.stringify(tracks),
+          JSON.stringify(roadmaps),
+          'gemini',
+          nowIso
+        );
+
+      return res.json({
+        success: true,
+        cached: false,
+        targetRole: finalRole,
+        detectedRole,
+        skillGaps,
+        tracks,
+        roadmaps,
+        source: 'gemini',
+        updated_at: nowIso,
+      });
+    } catch (err: any) {
+      const msg = err?.message || 'Failed to generate role-specific roadmap.';
+      console.error('Generate roadmap error:', msg);
+      return res.status(502).json({
+        success: false,
+        error: msg.includes('403') || msg.includes('API_KEY_INVALID')
+          ? 'Please verify your GEMINI_API_KEY in Settings > Secrets.'
+          : msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')
+          ? 'AI quota limit reached. Please wait a moment and try again.'
+          : 'Unable to generate roadmap right now. Please try again.',
+      });
+    }
+  });
+
+  // ============================================================================
+  // MULTI-DOMAIN JOB POOL, SKILL MATCHING & GEMINI ROLE JOB GENERATION (SQLite)
+  // ============================================================================
+  const SEEDED_JOBS = [
+    // AI/ML & Deep Learning (4)
+    {
+      id: 'JOB-AIML-01',
+      role: 'ML Engineer',
+      company: 'Fractal Analytics AI Labs',
+      domain: 'AI/ML & Deep Learning',
+      location: 'Bengaluru, Karnataka',
+      workMode: 'Hybrid',
+      minLpa: 9.0,
+      maxLpa: 18.0,
+      requiredSkills: ['python', 'machine learning', 'scikit-learn', 'pandas', 'sql'],
+      preferredSkills: ['pytorch', 'mlops', 'docker', 'aws'],
+      description: 'Train, evaluate, and productionize supervised ML pipelines, feature stores, and scalable batch/real-time inference APIs.',
+    },
+    {
+      id: 'JOB-AIML-02',
+      role: 'Applied AI Intern',
+      company: 'Sarvam AI Research',
+      domain: 'AI/ML & Deep Learning',
+      location: 'Bengaluru, Karnataka',
+      workMode: 'Hybrid',
+      minLpa: 5.0,
+      maxLpa: 10.0,
+      requiredSkills: ['python', 'deep learning', 'pytorch', 'machine learning'],
+      preferredSkills: ['transformers', 'langchain', 'huggingface', 'git'],
+      description: 'Prototype LLM evaluation harnesses, fine-tune lightweight neural models, and integrate retrieval-augmented workflows.',
+    },
+    {
+      id: 'JOB-AIML-03',
+      role: 'NLP Engineer',
+      company: 'Krutrim Intelligence',
+      domain: 'AI/ML & Deep Learning',
+      location: 'Hyderabad, Telangana',
+      workMode: 'Hybrid',
+      minLpa: 10.0,
+      maxLpa: 20.0,
+      requiredSkills: ['python', 'nlp', 'transformers', 'pytorch', 'deep learning'],
+      preferredSkills: ['huggingface', 'rag', 'fastapi', 'docker'],
+      description: 'Design multilingual tokenization, fine-tuning, and semantic search pipelines backed by transformer architectures and vector stores.',
+    },
+    {
+      id: 'JOB-AIML-04',
+      role: 'Computer Vision Engineer',
+      company: 'Detect Technologies',
+      domain: 'AI/ML & Deep Learning',
+      location: 'Chennai, Tamil Nadu',
+      workMode: 'On-site',
+      minLpa: 8.5,
+      maxLpa: 16.5,
+      requiredSkills: ['python', 'computer vision', 'opencv', 'deep learning', 'pytorch'],
+      preferredSkills: ['tensorflow', 'docker', 'onnx', 'linux'],
+      description: 'Build object detection, segmentation, and edge-optimized video analytics pipelines for industrial monitoring systems.',
+    },
+    // Cybersecurity (4)
+    {
+      id: 'JOB-SEC-01',
+      role: 'SOC Analyst',
+      company: 'Securonix Cyber Operations',
+      domain: 'Cybersecurity',
+      location: 'Pune, Maharashtra',
+      workMode: 'Hybrid',
+      minLpa: 6.0,
+      maxLpa: 12.0,
+      requiredSkills: ['siem', 'splunk', 'networking', 'linux', 'incident response'],
+      preferredSkills: ['wireshark', 'python', 'threat hunting', 'firewall'],
+      description: 'Monitor real-time security telemetry, triage SIEM alerts, investigate IOCs, and execute incident containment playbooks.',
+    },
+    {
+      id: 'JOB-SEC-02',
+      role: 'Security Engineer',
+      company: 'Paytm Cyber Defense',
+      domain: 'Cybersecurity',
+      location: 'Noida, Delhi NCR',
+      workMode: 'Hybrid',
+      minLpa: 9.0,
+      maxLpa: 18.0,
+      requiredSkills: ['owasp', 'cybersecurity', 'networking', 'linux', 'python'],
+      preferredSkills: ['aws', 'docker', 'burp suite', 'ci/cd'],
+      description: 'Harden web APIs and cloud infrastructure, perform threat modeling, and embed automated SAST/DAST security gates in CI/CD.',
+    },
+    {
+      id: 'JOB-SEC-03',
+      role: 'Penetration Tester',
+      company: 'Palo Alto Networks Unit',
+      domain: 'Cybersecurity',
+      location: 'Bengaluru, Karnataka',
+      workMode: 'Hybrid',
+      minLpa: 8.5,
+      maxLpa: 17.0,
+      requiredSkills: ['penetration testing', 'burp suite', 'nmap', 'owasp', 'kali linux'],
+      preferredSkills: ['metasploit', 'python', 'wireshark', 'vulnerability assessment'],
+      description: 'Conduct authorized web, API, and network penetration tests, document CVSS-rated findings, and guide remediation engineering.',
+    },
+    {
+      id: 'JOB-SEC-04',
+      role: 'Cloud Security Analyst',
+      company: 'Quick Heal Enterprise',
+      domain: 'Cybersecurity',
+      location: 'Pune, Maharashtra',
+      workMode: 'Remote',
+      minLpa: 7.0,
+      maxLpa: 14.0,
+      requiredSkills: ['cybersecurity', 'aws', 'linux', 'iam', 'networking'],
+      preferredSkills: ['terraform', 'siem', 'docker', 'vulnerability assessment'],
+      description: 'Audit multi-account cloud IAM postures, enforce least-privilege controls, and monitor runtime container threats.',
+    },
+    // Data Analytics & Data Science (4)
+    {
+      id: 'JOB-DATA-01',
+      role: 'Data Analyst',
+      company: 'Mu Sigma Decision Sciences',
+      domain: 'Data Analytics & Data Science',
+      location: 'Bengaluru, Karnataka',
+      workMode: 'On-site',
+      minLpa: 5.0,
+      maxLpa: 9.5,
+      requiredSkills: ['sql', 'python', 'excel', 'data visualization', 'power bi'],
+      preferredSkills: ['tableau', 'pandas', 'statistics', 'etl'],
+      description: 'Translate raw transactional data into executive KPI dashboards, cohort reports, and actionable growth insights.',
+    },
+    {
+      id: 'JOB-DATA-02',
+      role: 'Data Scientist',
+      company: 'Swiggy Data Platform',
+      domain: 'Data Analytics & Data Science',
+      location: 'Bengaluru, Karnataka',
+      workMode: 'Hybrid',
+      minLpa: 10.5,
+      maxLpa: 21.0,
+      requiredSkills: ['python', 'sql', 'machine learning', 'statistics', 'pandas'],
+      preferredSkills: ['a/b testing', 'xgboost', 'feature engineering', 'scikit-learn'],
+      description: 'Develop demand forecasting, pricing elasticity, and experimentation frameworks across high-volume marketplace datasets.',
+    },
+    {
+      id: 'JOB-DATA-03',
+      role: 'BI Engineer',
+      company: 'Flipkart Supply Chain Analytics',
+      domain: 'Data Analytics & Data Science',
+      location: 'Hyderabad, Telangana',
+      workMode: 'Hybrid',
+      minLpa: 7.5,
+      maxLpa: 14.0,
+      requiredSkills: ['sql', 'power bi', 'tableau', 'etl', 'data modeling'],
+      preferredSkills: ['python', 'postgresql', 'aws', 'looker'],
+      description: 'Architect governed semantic layers, automated ETL workflows, and self-serve operational dashboards for logistics teams.',
+    },
+    {
+      id: 'JOB-DATA-04',
+      role: 'Analytics Engineer',
+      company: 'Razorpay Risk Intelligence',
+      domain: 'Data Analytics & Data Science',
+      location: 'Bengaluru, Karnataka',
+      workMode: 'Hybrid',
+      minLpa: 8.5,
+      maxLpa: 16.0,
+      requiredSkills: ['sql', 'python', 'postgresql', 'etl', 'data modeling'],
+      preferredSkills: ['git', 'aws', 'pandas', 'ci/cd'],
+      description: 'Maintain reliable analytics warehouses, optimize complex window queries, and build clean data contracts for ML and BI.',
+    },
+    // Backend & Java (4)
+    {
+      id: 'JOB-JAVA-01',
+      role: 'Java Backend Developer',
+      company: 'Oracle Financial Services',
+      domain: 'Backend & Java',
+      location: 'Bengaluru, Karnataka',
+      workMode: 'Hybrid',
+      minLpa: 8.0,
+      maxLpa: 15.5,
+      requiredSkills: ['java', 'spring boot', 'sql', 'rest api', 'git'],
+      preferredSkills: ['hibernate', 'microservices', 'docker', 'junit'],
+      description: 'Build high-reliability banking APIs, transactional persistence layers, and automated integration test suites in Java.',
+    },
+    {
+      id: 'JOB-JAVA-02',
+      role: 'Spring Boot Engineer',
+      company: 'Walmart Global Tech',
+      domain: 'Backend & Java',
+      location: 'Chennai, Tamil Nadu',
+      workMode: 'Hybrid',
+      minLpa: 11.0,
+      maxLpa: 22.0,
+      requiredSkills: ['java', 'spring boot', 'microservices', 'postgresql', 'kafka'],
+      preferredSkills: ['kubernetes', 'redis', 'docker', 'aws'],
+      description: 'Design distributed inventory microservices, asynchronous Kafka event consumers, and fault-tolerant REST/gRPC contracts.',
+    },
+    {
+      id: 'JOB-JAVA-03',
+      role: 'Backend Systems Developer',
+      company: 'Persistent Systems',
+      domain: 'Backend & Java',
+      location: 'Pune, Maharashtra',
+      workMode: 'Remote',
+      minLpa: 7.5,
+      maxLpa: 14.5,
+      requiredSkills: ['python', 'sql', 'postgresql', 'rest api', 'docker'],
+      preferredSkills: ['redis', 'fastapi', 'aws', 'data structures'],
+      description: 'Build resilient API services, optimize relational query plans, and implement asynchronous caching and background jobs.',
+    },
+    {
+      id: 'JOB-JAVA-04',
+      role: 'API Platform Engineer',
+      company: 'Postman Engineering',
+      domain: 'Backend & Java',
+      location: 'Bengaluru, Karnataka',
+      workMode: 'Hybrid',
+      minLpa: 10.0,
+      maxLpa: 19.0,
+      requiredSkills: ['node.js', 'rest api', 'sql', 'javascript', 'git'],
+      preferredSkills: ['typescript', 'redis', 'docker', 'system design'],
+      description: 'Develop high-throughput API gateway middleware, rate-limiting policies, and observable microservice contracts.',
+    },
+    // Full-Stack & Software Engineering (4)
+    {
+      id: 'JOB-FSD-01',
+      role: 'SDE-1',
+      company: 'Atlassian India',
+      domain: 'Full-Stack & Software Engineering',
+      location: 'Bengaluru, Karnataka',
+      workMode: 'Hybrid',
+      minLpa: 12.0,
+      maxLpa: 24.0,
+      requiredSkills: ['data structures', 'algorithms', 'java', 'sql', 'system design'],
+      preferredSkills: ['react', 'aws', 'docker', 'git'],
+      description: 'Solve core engineering problems across collaboration products with clean object-oriented design and automated testing.',
+    },
+    {
+      id: 'JOB-FSD-02',
+      role: 'Full-Stack Engineer',
+      company: 'Infosys Core Systems',
+      domain: 'Full-Stack & Software Engineering',
+      location: 'Bengaluru, Karnataka',
+      workMode: 'Hybrid',
+      minLpa: 6.5,
+      maxLpa: 12.5,
+      requiredSkills: ['react', 'node.js', 'javascript', 'sql', 'rest api'],
+      preferredSkills: ['typescript', 'docker', 'git', 'aws'],
+      description: 'Architect and ship responsive full-stack web applications, RESTful APIs, and scalable relational database schemas.',
+    },
+    {
+      id: 'JOB-FSD-03',
+      role: 'Frontend Developer',
+      company: 'Zoho Corporation',
+      domain: 'Full-Stack & Software Engineering',
+      location: 'Chennai, Tamil Nadu',
+      workMode: 'On-site',
+      minLpa: 6.0,
+      maxLpa: 12.0,
+      requiredSkills: ['javascript', 'typescript', 'react', 'html', 'css'],
+      preferredSkills: ['next.js', 'tailwind css', 'git', 'rest api'],
+      description: 'Craft accessible, high-performance UI component systems with clean state management and responsive design discipline.',
+    },
+    {
+      id: 'JOB-FSD-04',
+      role: 'Software Engineer (Product)',
+      company: 'Freshworks Product Labs',
+      domain: 'Full-Stack & Software Engineering',
+      location: 'Chennai, Tamil Nadu',
+      workMode: 'Hybrid',
+      minLpa: 8.5,
+      maxLpa: 16.0,
+      requiredSkills: ['javascript', 'react', 'sql', 'rest api', 'git'],
+      preferredSkills: ['node.js', 'aws', 'redis', 'ci/cd'],
+      description: 'Own end-to-end SaaS product features from database migration and backend service APIs to polished frontend experiences.',
+    },
+    // Cloud & DevOps (4)
+    {
+      id: 'JOB-CLD-01',
+      role: 'Cloud Engineer',
+      company: 'Wipro Cloud Infrastructure',
+      domain: 'Cloud & DevOps',
+      location: 'Hyderabad, Telangana',
+      workMode: 'Hybrid',
+      minLpa: 7.5,
+      maxLpa: 14.5,
+      requiredSkills: ['aws', 'linux', 'networking', 'docker', 'terraform'],
+      preferredSkills: ['kubernetes', 'python', 'ci/cd', 'iam'],
+      description: 'Provision resilient VPC topologies, automate infrastructure-as-code stacks, and optimize multi-region cloud costs.',
+    },
+    {
+      id: 'JOB-CLD-02',
+      role: 'DevOps Intern',
+      company: 'Zomato Platform Engineering',
+      domain: 'Cloud & DevOps',
+      location: 'Gurugram, Delhi NCR',
+      workMode: 'Hybrid',
+      minLpa: 4.5,
+      maxLpa: 9.0,
+      requiredSkills: ['linux', 'docker', 'git', 'ci/cd', 'aws'],
+      preferredSkills: ['github actions', 'kubernetes', 'bash', 'python'],
+      description: 'Automate build/test/deploy workflows, containerize backend services, and support observability dashboard alerting.',
+    },
+    {
+      id: 'JOB-CLD-03',
+      role: 'Site Reliability Engineer (SRE)',
+      company: 'PhonePe Infrastructure',
+      domain: 'Cloud & DevOps',
+      location: 'Bengaluru, Karnataka',
+      workMode: 'Hybrid',
+      minLpa: 11.0,
+      maxLpa: 22.0,
+      requiredSkills: ['linux', 'kubernetes', 'docker', 'prometheus', 'grafana'],
+      preferredSkills: ['terraform', 'python', 'aws', 'incident response'],
+      description: 'Maintain high-availability production clusters, automate failover runbooks, and drive SLO/SLI telemetry observability.',
+    },
+    {
+      id: 'JOB-CLD-04',
+      role: 'Platform / Kubernetes Engineer',
+      company: 'Nutanix Hybrid Cloud',
+      domain: 'Cloud & DevOps',
+      location: 'Pune, Maharashtra',
+      workMode: 'Hybrid',
+      minLpa: 10.0,
+      maxLpa: 19.5,
+      requiredSkills: ['kubernetes', 'docker', 'terraform', 'linux', 'ci/cd'],
+      preferredSkills: ['helm', 'argocd', 'aws', 'prometheus'],
+      description: 'Build self-service GitOps deployment platforms, hardened container base images, and Helm chart automation suites.',
+    },
+  ];
+
+  // Seed jobs table idempotently on startup
+  try {
+    const insertJobStmt = sqliteDb.prepare(
+      `INSERT OR IGNORE INTO jobs
+       (id, role, company, domain, location, work_mode, min_lpa, max_lpa, required_skills_json, preferred_skills_json, description, source, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    const seedTimestamp = new Date().toISOString();
+    for (const j of SEEDED_JOBS) {
+      insertJobStmt.run(
+        j.id,
+        j.role,
+        j.company,
+        j.domain,
+        j.location,
+        j.workMode,
+        j.minLpa,
+        j.maxLpa,
+        JSON.stringify(j.requiredSkills),
+        JSON.stringify(j.preferredSkills),
+        j.description,
+        'seed',
+        seedTimestamp
+      );
+    }
+    const jobCount = sqliteDb.prepare('SELECT COUNT(*) as c FROM jobs').get() as { c: number };
+    console.log(`Jobs catalog ready (${jobCount.c} roles in SQLite)`);
+  } catch (jobSeedErr: any) {
+    console.warn('Jobs table seed notice:', jobSeedErr?.message || jobSeedErr);
+  }
+
+  const SKILL_ALIAS_MAP: Record<string, string> = {
+    js: 'javascript',
+    ecmascript: 'javascript',
+    es6: 'javascript',
+    ts: 'typescript',
+    py: 'python',
+    python3: 'python',
+    ml: 'machine learning',
+    dl: 'deep learning',
+    ai: 'artificial intelligence',
+    genai: 'generative ai',
+    llms: 'llm',
+    'large language models': 'llm',
+    'large language model': 'llm',
+    'natural language processing': 'nlp',
+    cv: 'computer vision',
+    sklearn: 'scikit-learn',
+    'scikit learn': 'scikit-learn',
+    tf: 'tensorflow',
+    hf: 'huggingface',
+    'hugging face': 'huggingface',
+    reactjs: 'react',
+    'react.js': 'react',
+    nextjs: 'next.js',
+    node: 'node.js',
+    nodejs: 'node.js',
+    expressjs: 'express',
+    'express.js': 'express',
+    postgres: 'postgresql',
+    psql: 'postgresql',
+    mongo: 'mongodb',
+    k8s: 'kubernetes',
+    cicd: 'ci/cd',
+    'ci cd': 'ci/cd',
+    rest: 'rest api',
+    restful: 'rest api',
+    'rest apis': 'rest api',
+    'restful apis': 'rest api',
+    'restful api': 'rest api',
+    dsa: 'data structures',
+    'data structures and algorithms': 'data structures',
+    'data structures & algorithms': 'data structures',
+    algo: 'algorithms',
+    oops: 'object-oriented programming',
+    oop: 'object-oriented programming',
+    'spring': 'spring boot',
+    springboot: 'spring boot',
+    hibernate: 'hibernate',
+    powerbi: 'power bi',
+    'ms excel': 'excel',
+    'data viz': 'data visualization',
+    pentest: 'penetration testing',
+    pentesting: 'penetration testing',
+    'pen-testing': 'penetration testing',
+    'ethical hacking': 'penetration testing',
+    'cyber security': 'cybersecurity',
+    infosec: 'cybersecurity',
+    'information security': 'cybersecurity',
+    'owasp top 10': 'owasp',
+    burpsuite: 'burp suite',
+    kali: 'kali linux',
+    'vuln assessment': 'vulnerability assessment',
+    gcp: 'google cloud',
+    tailwind: 'tailwind css',
+    tailwindcss: 'tailwind css',
+    html5: 'html',
+    css3: 'css',
+    'amazon web services': 'aws',
+    'shell scripting': 'bash',
+    'shell': 'bash',
+    'ab testing': 'a/b testing',
+    'soc': 'incident response',
+  };
+
+  const KNOWN_SKILL_VOCAB = Array.from(
+    new Set([
+      ...SEEDED_JOBS.flatMap((j) => [...j.requiredSkills, ...j.preferredSkills]),
+      'javascript', 'typescript', 'python', 'java', 'c++', 'c#', 'go', 'golang', 'rust', 'r',
+      'react', 'next.js', 'vue', 'angular', 'node.js', 'express', 'fastapi', 'django', 'flask',
+      'spring boot', 'hibernate', 'jpa', 'maven', 'gradle', 'junit',
+      'sql', 'postgresql', 'mysql', 'sqlite', 'mongodb', 'redis', 'kafka', 'graphql', 'rest api',
+      'html', 'css', 'tailwind css', 'git', 'github actions', 'jenkins', 'ci/cd',
+      'docker', 'kubernetes', 'helm', 'argocd', 'terraform', 'ansible', 'aws', 'azure', 'google cloud',
+      'linux', 'bash', 'networking', 'prometheus', 'grafana', 'iam',
+      'machine learning', 'deep learning', 'artificial intelligence', 'scikit-learn', 'pytorch', 'tensorflow',
+      'keras', 'transformers', 'huggingface', 'langchain', 'llm', 'rag', 'nlp', 'computer vision', 'opencv', 'mlops', 'onnx', 'xgboost',
+      'pandas', 'numpy', 'scipy', 'statistics', 'excel', 'power bi', 'tableau', 'looker', 'etl', 'data visualization', 'data modeling', 'a/b testing', 'feature engineering',
+      'cybersecurity', 'siem', 'splunk', 'owasp', 'penetration testing', 'burp suite', 'nmap', 'wireshark',
+      'kali linux', 'metasploit', 'incident response', 'threat hunting', 'firewall', 'vulnerability assessment',
+      'data structures', 'algorithms', 'system design', 'microservices', 'object-oriented programming', 'problem solving',
+    ])
+  );
+
+  function normalizeSkillToken(raw: string): string {
+    const cleaned = raw.trim().toLowerCase().replace(/\s+/g, ' ').replace(/^[.,;:]+|[.,;:]+$/g, '');
+    if (!cleaned) return '';
+    return SKILL_ALIAS_MAP[cleaned] || cleaned;
+  }
+
+  function extractAllNormalizedCandidateSkills(profile: any, resumeText: string): string[] {
+    const result = new Set<string>();
+    const addRaw = (val: string) => {
+      const norm = normalizeSkillToken(val);
+      if (norm && !norm.includes('not present')) result.add(norm);
+    };
+
+    if (Array.isArray(profile?.skills)) {
+      for (const s of profile.skills) {
+        if (typeof s === 'string') addRaw(s);
+      }
+    }
+    if (typeof profile?.skillsText === 'string') {
+      for (const tok of profile.skillsText.split(/[,;\n|/]+/)) {
+        addRaw(tok);
+      }
+    }
+
+    const fullText = [
+      Array.isArray(profile?.skills) ? profile.skills.join(' ') : '',
+      typeof profile?.skillsText === 'string' ? profile.skillsText : '',
+      Array.isArray(profile?.projects) ? profile.projects.join(' ') : '',
+      Array.isArray(profile?.certifications) ? profile.certifications.join(' ') : '',
+      typeof profile?.field === 'string' ? profile.field : '',
+      typeof profile?.interests === 'string' ? profile.interests : '',
+      resumeText || '',
+    ].join(' ').toLowerCase();
+
+    // Check aliases in full text
+    for (const [alias, canonical] of Object.entries(SKILL_ALIAS_MAP)) {
+      const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      if (new RegExp(`(?:^|[^a-z0-9+#.])${escaped}(?:$|[^a-z0-9+#.])`, 'i').test(fullText)) {
+        result.add(canonical);
+      }
+    }
+
+    // Check canonical vocabulary in full text
+    for (const skill of KNOWN_SKILL_VOCAB) {
+      const escaped = skill.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      if (new RegExp(`(?:^|[^a-z0-9+#.])${escaped}(?:$|[^a-z0-9+#.])`, 'i').test(fullText)) {
+        result.add(skill);
+      }
+    }
+
+    return Array.from(result);
+  }
+
+  function tokenizeForTfIdf(text: string): string[] {
+    const stop = new Set([
+      'and', 'the', 'for', 'with', 'from', 'that', 'this', 'into', 'your', 'our', 'will',
+      'are', 'have', 'using', 'build', 'design', 'across', 'including', 'high', 'end',
+    ]);
+    return text
+      .toLowerCase()
+      .replace(/[^a-z0-9+#.\s/-]/g, ' ')
+      .split(/\s+/)
+      .map((t) => normalizeSkillToken(t))
+      .filter((t) => t.length >= 2 && !stop.has(t));
+  }
+
+  function computeTfIdfCosineScores(candidateText: string, jobDocs: string[]): number[] {
+    const docs = [candidateText, ...jobDocs].map((d) => tokenizeForTfIdf(d));
+    const df = new Map<string, number>();
+    for (const tokens of docs) {
+      const unique = new Set(tokens);
+      for (const tok of unique) {
+        df.set(tok, (df.get(tok) || 0) + 1);
+      }
+    }
+    const totalDocs = docs.length;
+    const toVector = (tokens: string[]): Map<string, number> => {
+      const tf = new Map<string, number>();
+      for (const tok of tokens) tf.set(tok, (tf.get(tok) || 0) + 1);
+      const vec = new Map<string, number>();
+      const len = Math.max(1, tokens.length);
+      for (const [tok, count] of tf.entries()) {
+        const idf = Math.log((totalDocs + 1) / ((df.get(tok) || 0) + 1)) + 1;
+        vec.set(tok, (count / len) * idf);
+      }
+      return vec;
+    };
+
+    const candVec = toVector(docs[0]);
+    let candNormSq = 0;
+    for (const v of candVec.values()) candNormSq += v * v;
+    const candNorm = Math.sqrt(candNormSq);
+
+    return docs.slice(1).map((jobTokens) => {
+      if (candNorm === 0 || jobTokens.length === 0) return 0;
+      const jobVec = toVector(jobTokens);
+      let dot = 0;
+      let jobNormSq = 0;
+      for (const [tok, jv] of jobVec.entries()) {
+        jobNormSq += jv * jv;
+        const cv = candVec.get(tok);
+        if (cv) dot += cv * jv;
+      }
+      const jobNorm = Math.sqrt(jobNormSq);
+      if (jobNorm === 0) return 0;
+      const cosine = dot / (candNorm * jobNorm);
+      // Scale cosine similarity into an intuitive 0..100 match band
+      return Math.min(100, Math.round(Math.pow(cosine, 0.72) * 100));
+    });
+  }
+
+  function mapJobRow(row: any) {
+    let requiredSkills: string[] = [];
+    let preferredSkills: string[] = [];
+    try {
+      requiredSkills = JSON.parse(row.required_skills_json || '[]');
+    } catch {}
+    try {
+      preferredSkills = JSON.parse(row.preferred_skills_json || '[]');
+    } catch {}
+    return {
+      id: row.id,
+      role: row.role,
+      company: row.company,
+      domain: row.domain,
+      location: row.location,
+      workMode: row.work_mode,
+      minLpa: Number(row.min_lpa),
+      maxLpa: Number(row.max_lpa),
+      requiredSkills,
+      preferredSkills,
+      description: row.description,
+      source: row.source || 'seed',
+    };
+  }
+
+  function scoreJobsAgainstCandidate(opts: {
+    jobs: ReturnType<typeof mapJobRow>[];
+    profile: any;
+    resumeText: string;
+    targetRole: string;
+    method: 'hybrid' | 'weighted' | 'semantic';
+  }) {
+    const normalizedCandSkills = extractAllNormalizedCandidateSkills(opts.profile, opts.resumeText);
+    const candSkillSet = new Set(normalizedCandSkills);
+
+    const detectedRole = opts.targetRole || detectTargetRoleFromProfileAndResume(opts.profile, opts.resumeText);
+    const roleLower = detectedRole.toLowerCase();
+    const interestsLower = cleanNotPresent(opts.profile?.interests).toLowerCase();
+    const fieldLower = cleanNotPresent(opts.profile?.field).toLowerCase();
+
+    const candidateDoc = [
+      normalizedCandSkills.join(' '),
+      detectedRole,
+      interestsLower,
+      fieldLower,
+      Array.isArray(opts.profile?.projects) ? opts.profile.projects.join(' ') : '',
+      Array.isArray(opts.profile?.certifications) ? opts.profile.certifications.join(' ') : '',
+      (opts.resumeText || '').slice(0, 2000),
+    ].join(' ');
+
+    const jobDocs = opts.jobs.map((j) =>
+      [
+        j.role,
+        j.domain,
+        j.description,
+        j.requiredSkills.map((s) => normalizeSkillToken(s)).join(' '),
+        j.preferredSkills.map((s) => normalizeSkillToken(s)).join(' '),
+      ].join(' ')
+    );
+
+    const semanticScores = computeTfIdfCosineScores(candidateDoc, jobDocs);
+
+    const scored = opts.jobs.map((job, idx) => {
+      const reqNorms = job.requiredSkills.map((s) => ({ raw: s, norm: normalizeSkillToken(s) }));
+      const prefNorms = job.preferredSkills.map((s) => ({ raw: s, norm: normalizeSkillToken(s) }));
+
+      const matchedReq = reqNorms.filter((item) => candSkillSet.has(item.norm)).map((item) => item.raw);
+      const missingReq = reqNorms.filter((item) => !candSkillSet.has(item.norm)).map((item) => item.raw);
+      const matchedPref = prefNorms.filter((item) => candSkillSet.has(item.norm)).map((item) => item.raw);
+
+      if (normalizedCandSkills.length === 0) {
+        return {
+          ...job,
+          matchedReq: [],
+          missingReq: job.requiredSkills,
+          matchedPref: [],
+          weightedScore: 0,
+          semanticScore: 0,
+          hybridScore: 0,
+          matchScore: 0,
+        };
+      }
+
+      const roleDomainMatch =
+        job.role.toLowerCase().includes(roleLower) ||
+        job.domain.toLowerCase().includes(roleLower) ||
+        (roleLower.includes('ai') && job.domain.includes('AI/ML')) ||
+        (roleLower.includes('ml') && job.domain.includes('AI/ML')) ||
+        (roleLower.includes('cyber') && job.domain.includes('Cybersecurity')) ||
+        (roleLower.includes('security') && job.domain.includes('Cybersecurity')) ||
+        (roleLower.includes('data') && job.domain.includes('Data Analytics')) ||
+        (roleLower.includes('java') && job.domain.includes('Backend & Java')) ||
+        (roleLower.includes('devops') && job.domain.includes('Cloud & DevOps')) ||
+        (roleLower.includes('cloud') && job.domain.includes('Cloud & DevOps')) ||
+        (roleLower.includes('full-stack') && job.domain.includes('Full-Stack')) ||
+        (interestsLower && job.domain.toLowerCase().includes(interestsLower)) ||
+        (fieldLower && job.domain.toLowerCase().includes(fieldLower));
+
+      const weightedScore = Math.min(
+        100,
+        Math.round(
+          (matchedReq.length / Math.max(1, job.requiredSkills.length)) * 60 +
+          (matchedPref.length / Math.max(1, job.preferredSkills.length)) * 20 +
+          (roleDomainMatch ? 10 : 3) +
+          (opts.profile?.experience === 'Experienced' ? 10 : opts.profile?.experience === 'Intermediate' ? 7 : 4)
+        )
+      );
+
+      const semanticScore = semanticScores[idx] ?? 0;
+      const hybridScore = Math.round(weightedScore * 0.65 + semanticScore * 0.35);
+
+      return {
+        ...job,
+        matchedReq,
+        missingReq,
+        matchedPref,
+        weightedScore,
+        semanticScore,
+        hybridScore,
+        matchScore:
+          opts.method === 'hybrid'
+            ? hybridScore
+            : opts.method === 'weighted'
+            ? weightedScore
+            : semanticScore,
+      };
+    });
+
+    scored.sort((a, b) => b.matchScore - a.matchScore);
+    return { scored, normalizedCandSkills, detectedRole };
+  }
+
+  app.get('/api/jobs', (req, res) => {
+    try {
+      const domainFilter = typeof req.query?.domain === 'string' ? req.query.domain.trim() : '';
+      const minLpa = req.query?.minLpa ? Number(req.query.minLpa) : 0;
+      const rows = sqliteDb.prepare('SELECT * FROM jobs ORDER BY created_at DESC, id ASC').all() as any[];
+      let jobs = rows.map(mapJobRow);
+      if (domainFilter && domainFilter !== 'All') {
+        jobs = jobs.filter((j) => j.domain === domainFilter);
+      }
+      if (!Number.isNaN(minLpa) && minLpa > 0) {
+        jobs = jobs.filter((j) => j.maxLpa >= minLpa);
+      }
+      return res.json({ success: true, total: jobs.length, jobs });
+    } catch (err: any) {
+      console.error('Get jobs error:', err?.message || err);
+      return res.status(500).json({ success: false, error: 'Failed to load job catalog.' });
+    }
+  });
+
+  app.post('/api/jobs/match', (req, res) => {
+    try {
+      const profile = req.body?.profile && typeof req.body.profile === 'object' ? req.body.profile : {};
+      const resumeText = typeof req.body?.resumeText === 'string' ? req.body.resumeText.slice(0, 8000) : '';
+      const targetRole = typeof req.body?.targetRole === 'string' ? req.body.targetRole.trim().slice(0, 80) : '';
+      const rawMethod = req.body?.method;
+      const method: 'hybrid' | 'weighted' | 'semantic' =
+        rawMethod === 'weighted' || rawMethod === 'semantic' ? rawMethod : 'hybrid';
+      const domainFilter = typeof req.body?.domain === 'string' ? req.body.domain.trim() : 'All';
+      const minLpa = typeof req.body?.minLpa === 'number' && !Number.isNaN(req.body.minLpa) ? req.body.minLpa : 0;
+
+      const rows = sqliteDb.prepare('SELECT * FROM jobs').all() as any[];
+      let pool = rows.map(mapJobRow);
+      if (domainFilter && domainFilter !== 'All') {
+        pool = pool.filter((j) => j.domain === domainFilter);
+      }
+      if (minLpa > 0) {
+        pool = pool.filter((j) => j.maxLpa >= minLpa);
+      }
+
+      const { scored, normalizedCandSkills, detectedRole } = scoreJobsAgainstCandidate({
+        jobs: pool,
+        profile,
+        resumeText,
+        targetRole,
+        method,
+      });
+
+      return res.json({
+        success: true,
+        method,
+        totalPoolSize: rows.length,
+        candidateSkillsCount: normalizedCandSkills.length,
+        matchedSkillsUsed: normalizedCandSkills,
+        detectedRole,
+        jobs: scored,
+      });
+    } catch (err: any) {
+      console.error('Match jobs error:', err?.message || err);
+      return res.status(500).json({ success: false, error: 'Failed to match candidate skills against jobs.' });
+    }
+  });
+
+  const GENERATED_JOBS_SCHEMA = {
+    type: 'object',
+    properties: {
+      jobs: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            role: { type: 'string' },
+            company: { type: 'string' },
+            domain: { type: 'string' },
+            location: { type: 'string' },
+            workMode: { type: 'string' },
+            minLpa: { type: 'number' },
+            maxLpa: { type: 'number' },
+            requiredSkills: { type: 'array', items: { type: 'string' } },
+            preferredSkills: { type: 'array', items: { type: 'string' } },
+            description: { type: 'string' },
+          },
+          required: [
+            'role',
+            'company',
+            'domain',
+            'location',
+            'workMode',
+            'minLpa',
+            'maxLpa',
+            'requiredSkills',
+            'preferredSkills',
+            'description',
+          ],
+        },
+      },
+    },
+    required: ['jobs'],
+  };
+
+  app.post('/api/jobs/generate-for-role', async (req, res) => {
+    try {
+      const profile = req.body?.profile && typeof req.body.profile === 'object' ? req.body.profile : {};
+      const resumeText = typeof req.body?.resumeText === 'string' ? req.body.resumeText.slice(0, 6000) : '';
+      const explicitRole = typeof req.body?.targetRole === 'string' ? req.body.targetRole.trim().slice(0, 80) : '';
+      const methodRaw = req.body?.method;
+      const method: 'hybrid' | 'weighted' | 'semantic' =
+        methodRaw === 'weighted' || methodRaw === 'semantic' ? methodRaw : 'hybrid';
+
+      const targetRole = explicitRole || detectTargetRoleFromProfileAndResume(profile, resumeText);
+      const candidateSkills = extractAllNormalizedCandidateSkills(profile, resumeText);
+
+      if (!process.env.GEMINI_API_KEY) {
+        return res.status(503).json({
+          success: false,
+          error: 'GEMINI_API_KEY is not configured. Please add it in Settings > Secrets.',
+        });
+      }
+
+      const prompt = `Generate EXACTLY 5 realistic, distinct Indian tech job postings specifically for the target role/domain "${targetRole}".
+Candidate skills to consider (so roles are realistic matches with slight stretch skills too): ${candidateSkills.slice(0, 20).join(', ') || targetRole}.
+Rules:
+- Use realistic company names (well-known product companies, startups, or global tech centers in India).
+- Use realistic Indian tech hubs (Bengaluru, Hyderabad, Pune, Chennai, Gurugram, Noida, Mumbai).
+- workMode must be one of "Hybrid", "Remote", or "On-site".
+- minLpa and maxLpa must be realistic numbers in LPA (e.g., 6.0 to 16.0).
+- requiredSkills: 4 to 5 concise lowercase skill strings matching industry terms for "${targetRole}".
+- preferredSkills: 3 to 4 concise lowercase skill strings.
+- description: 1 concise plain-text sentence (no markdown, no emojis).
+- domain: concise category name (e.g., "AI/ML & Deep Learning", "Cybersecurity", "Data Analytics & Data Science", "Backend & Java", "Cloud & DevOps", "Full-Stack & Software Engineering").`;
+
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        input: prompt,
+        system_instruction:
+          'You generate structured, realistic job listings for an employment intelligence platform. Output valid JSON matching the schema with zero markdown and zero emojis.',
+        generation_config: { thinking_level: 'minimal' },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: GENERATED_JOBS_SCHEMA,
+        },
+        store: false,
+      });
+
+      const rawJson = interaction.output_text?.trim();
+      if (!rawJson) {
+        return res.status(502).json({ success: false, error: 'Empty response from AI job generator.' });
+      }
+
+      const parsed = JSON.parse(rawJson.replace(/^```json\s*|\s*```$/g, '').trim());
+      const incoming = Array.isArray(parsed?.jobs) ? parsed.jobs.slice(0, 5) : [];
+
+      const checkDupStmt = sqliteDb.prepare(
+        'SELECT id FROM jobs WHERE LOWER(role) = LOWER(?) AND LOWER(company) = LOWER(?) LIMIT 1'
+      );
+      const insertStmt = sqliteDb.prepare(
+        `INSERT INTO jobs
+         (id, role, company, domain, location, work_mode, min_lpa, max_lpa, required_skills_json, preferred_skills_json, description, source, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+
+      const added: any[] = [];
+      const nowIso = new Date().toISOString();
+
+      for (const item of incoming) {
+        const role = cleanRoadmapText(item?.role);
+        const company = cleanRoadmapText(item?.company);
+        if (!role || !company) continue;
+        if (checkDupStmt.get(role, company)) continue;
+
+        const id = `JOB-AI-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+        const domain = cleanRoadmapText(item?.domain, targetRole);
+        const location = cleanRoadmapText(item?.location, 'Bengaluru, Karnataka');
+        const wmRaw = cleanRoadmapText(item?.workMode, 'Hybrid');
+        const workMode = wmRaw === 'Remote' || wmRaw === 'On-site' ? wmRaw : 'Hybrid';
+        const minLpa = Math.max(3, Number(item?.minLpa) || 6);
+        const maxLpa = Math.max(minLpa + 1, Number(item?.maxLpa) || minLpa + 5);
+        const reqSkills = Array.isArray(item?.requiredSkills)
+          ? item.requiredSkills.map((s: any) => normalizeSkillToken(String(s))).filter(Boolean).slice(0, 6)
+          : [];
+        const prefSkills = Array.isArray(item?.preferredSkills)
+          ? item.preferredSkills.map((s: any) => normalizeSkillToken(String(s))).filter(Boolean).slice(0, 5)
+          : [];
+        const description = cleanRoadmapText(item?.description, `Contribute to ${role} initiatives at ${company}.`);
+
+        insertStmt.run(
+          id,
+          role,
+          company,
+          domain,
+          location,
+          workMode,
+          minLpa,
+          maxLpa,
+          JSON.stringify(reqSkills),
+          JSON.stringify(prefSkills),
+          description,
+          'gemini',
+          nowIso
+        );
+        added.push({ id, role, company, domain, location, workMode, minLpa, maxLpa, requiredSkills: reqSkills, preferredSkills: prefSkills, description });
+      }
+
+      const allRows = sqliteDb.prepare('SELECT * FROM jobs').all() as any[];
+      const allJobs = allRows.map(mapJobRow);
+      const { scored, normalizedCandSkills, detectedRole } = scoreJobsAgainstCandidate({
+        jobs: allJobs,
+        profile,
+        resumeText,
+        targetRole,
+        method,
+      });
+
+      return res.json({
+        success: true,
+        targetRole,
+        detectedRole,
+        addedCount: added.length,
+        addedJobs: added,
+        totalPoolSize: allJobs.length,
+        candidateSkillsCount: normalizedCandSkills.length,
+        jobs: scored,
+      });
+    } catch (err: any) {
+      console.error('Generate domain jobs error:', err?.message || err);
+      return res.status(502).json({
+        success: false,
+        error: 'Unable to generate domain-specific roles right now.',
+      });
+    }
+  });
+
+  // ============================================================================
+  // PER-USER APPLICATION TRACKER ENDPOINTS (SQLite, Auth Required)
+  // ============================================================================
+  const VALID_APPLICATION_STATUSES = [
+    'Saved',
+    'Applied',
+    'Assessment',
+    'Interview',
+    'Offer',
+    'Rejected',
+  ] as const;
+
+  function mapApplicationRow(row: any) {
+    const salaryMin = Number(row.salary_min) || 0;
+    const salaryMax = Number(row.salary_max) || 0;
+    const ctcBand =
+      typeof row.ctc_band === 'string' && row.ctc_band.trim()
+        ? row.ctc_band.trim()
+        : salaryMin > 0 || salaryMax > 0
+        ? `${salaryMin} - ${salaryMax} LPA`
+        : 'Not specified';
+    return {
+      id: String(row.id),
+      jobId: String(row.job_id || ''),
+      role: String(row.role || ''),
+      company: String(row.company || ''),
+      location: String(row.location || ''),
+      workMode: String(row.work_mode || 'Hybrid'),
+      ctcBand,
+      salaryMin,
+      salaryMax,
+      status: VALID_APPLICATION_STATUSES.includes(row.status) ? row.status : 'Saved',
+      notes: String(row.notes || ''),
+      createdAt: String(row.created_at || ''),
+      updatedAt: String(row.updated_at || ''),
+    };
+  }
+
+  function resolveAuthUserId(req: express.Request): string {
+    const authUser = (req as any).authUser as { user_id?: string; email?: string } | undefined;
+    return String(authUser?.user_id || authUser?.email || '').trim();
+  }
+
+  app.get('/api/applications', requireAuth, (req, res) => {
+    try {
+      const userId = resolveAuthUserId(req);
+      if (!userId) {
+        return res.status(401).json({ success: false, error: 'Authentication required.' });
+      }
+      const rows = sqliteDb
+        .prepare('SELECT * FROM applications WHERE user_id = ? ORDER BY updated_at DESC, created_at DESC')
+        .all(userId) as any[];
+      const applications = rows.map(mapApplicationRow);
+      return res.json({ success: true, total: applications.length, applications });
+    } catch (err: any) {
+      console.error('Get applications error:', err?.message || err);
+      return res.status(500).json({ success: false, error: 'Failed to load applications.' });
+    }
+  });
+
+  app.post('/api/applications', requireAuth, (req, res) => {
+    try {
+      const userId = resolveAuthUserId(req);
+      if (!userId) {
+        return res.status(401).json({ success: false, error: 'Authentication required.' });
+      }
+
+      const role = typeof req.body?.role === 'string' ? req.body.role.trim().slice(0, 140) : '';
+      const company = typeof req.body?.company === 'string' ? req.body.company.trim().slice(0, 140) : '';
+      if (!role || !company) {
+        return res.status(400).json({ success: false, error: 'Role and company are required.' });
+      }
+
+      const existing = sqliteDb
+        .prepare(
+          'SELECT id FROM applications WHERE user_id = ? AND LOWER(role) = LOWER(?) AND LOWER(company) = LOWER(?) LIMIT 1'
+        )
+        .get(userId, role, company) as { id: string } | undefined;
+      if (existing) {
+        return res.status(409).json({
+          success: false,
+          duplicate: true,
+          error: 'Application already saved in tracker.',
+        });
+      }
+
+      const jobId = typeof req.body?.jobId === 'string' ? req.body.jobId.trim().slice(0, 80) : '';
+      const location = typeof req.body?.location === 'string' ? req.body.location.trim().slice(0, 120) : '';
+      const workMode = typeof req.body?.workMode === 'string' ? req.body.workMode.trim().slice(0, 40) : 'Hybrid';
+      const rawMin = Number(req.body?.salaryMin ?? req.body?.minLpa ?? 0);
+      const rawMax = Number(req.body?.salaryMax ?? req.body?.maxLpa ?? 0);
+      const salaryMin = Number.isFinite(rawMin) && rawMin >= 0 ? rawMin : 0;
+      const salaryMax = Number.isFinite(rawMax) && rawMax >= 0 ? rawMax : salaryMin;
+      const ctcBandRaw = typeof req.body?.ctcBand === 'string' ? req.body.ctcBand.trim().slice(0, 60) : '';
+      const ctcBand =
+        ctcBandRaw || (salaryMin > 0 || salaryMax > 0 ? `${salaryMin} - ${salaryMax} LPA` : 'Not specified');
+      const rawStatus = typeof req.body?.status === 'string' ? req.body.status.trim() : 'Saved';
+      const status = (VALID_APPLICATION_STATUSES as readonly string[]).includes(rawStatus) ? rawStatus : 'Saved';
+      const notes = typeof req.body?.notes === 'string' ? req.body.notes.trim().slice(0, 1000) : '';
+
+      const id = `APP-${crypto.randomBytes(5).toString('hex').toUpperCase()}`;
+      const nowIso = new Date().toISOString();
+
+      sqliteDb
+        .prepare(
+          `INSERT INTO applications
+           (id, user_id, job_id, role, company, location, work_mode, ctc_band, salary_min, salary_max, status, notes, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          id,
+          userId,
+          jobId,
+          role,
+          company,
+          location,
+          workMode,
+          ctcBand,
+          salaryMin,
+          salaryMax,
+          status,
+          notes,
+          nowIso,
+          nowIso
+        );
+
+      const savedRow = sqliteDb
+        .prepare('SELECT * FROM applications WHERE id = ? AND user_id = ? LIMIT 1')
+        .get(id, userId) as any;
+
+      return res.status(201).json({
+        success: true,
+        application: mapApplicationRow(savedRow),
+      });
+    } catch (err: any) {
+      if (String(err?.message || '').toLowerCase().includes('unique')) {
+        return res.status(409).json({
+          success: false,
+          duplicate: true,
+          error: 'Application already saved in tracker.',
+        });
+      }
+      console.error('Create application error:', err?.message || err);
+      return res.status(500).json({ success: false, error: 'Failed to save application.' });
+    }
+  });
+
+  app.patch('/api/applications/:id', requireAuth, (req, res) => {
+    try {
+      const userId = resolveAuthUserId(req);
+      const id = String(req.params.id || '').trim();
+      if (!userId || !id) {
+        return res.status(400).json({ success: false, error: 'Valid application ID required.' });
+      }
+
+      const existing = sqliteDb
+        .prepare('SELECT * FROM applications WHERE id = ? AND user_id = ? LIMIT 1')
+        .get(id, userId) as any;
+      if (!existing) {
+        return res.status(404).json({ success: false, error: 'Application not found.' });
+      }
+
+      let nextStatus = existing.status;
+      if (req.body?.status !== undefined) {
+        const rawStatus = String(req.body.status).trim();
+        if (!(VALID_APPLICATION_STATUSES as readonly string[]).includes(rawStatus)) {
+          return res.status(400).json({
+            success: false,
+            error: `Invalid status. Allowed: ${VALID_APPLICATION_STATUSES.join(', ')}.`,
+          });
+        }
+        nextStatus = rawStatus;
+      }
+
+      let nextNotes = existing.notes;
+      if (req.body?.notes !== undefined) {
+        nextNotes = String(req.body.notes ?? '').trim().slice(0, 1000);
+      }
+
+      const nowIso = new Date().toISOString();
+      sqliteDb
+        .prepare('UPDATE applications SET status = ?, notes = ?, updated_at = ? WHERE id = ? AND user_id = ?')
+        .run(nextStatus, nextNotes, nowIso, id, userId);
+
+      const updated = sqliteDb
+        .prepare('SELECT * FROM applications WHERE id = ? AND user_id = ? LIMIT 1')
+        .get(id, userId) as any;
+
+      return res.json({
+        success: true,
+        application: mapApplicationRow(updated),
+      });
+    } catch (err: any) {
+      console.error('Update application error:', err?.message || err);
+      return res.status(500).json({ success: false, error: 'Failed to update application.' });
+    }
+  });
+
+  app.delete('/api/applications/:id', requireAuth, (req, res) => {
+    try {
+      const userId = resolveAuthUserId(req);
+      const id = String(req.params.id || '').trim();
+      if (!userId || !id) {
+        return res.status(400).json({ success: false, error: 'Valid application ID required.' });
+      }
+
+      const result = sqliteDb
+        .prepare('DELETE FROM applications WHERE id = ? AND user_id = ?')
+        .run(id, userId);
+      if (result.changes === 0) {
+        return res.status(404).json({ success: false, error: 'Application not found.' });
+      }
+
+      return res.json({ success: true, deletedId: id });
+    } catch (err: any) {
+      console.error('Delete application error:', err?.message || err);
+      return res.status(500).json({ success: false, error: 'Failed to delete application.' });
     }
   });
 

@@ -586,3 +586,19 @@ export const ROADMAPS_BY_DURATION: Record<6 | 12 | 18, RoadmapMilestone[]> = {
   12: ROADMAP_12_WEEKS,
   18: ROADMAP_18_WEEKS
 };
+
+export const ROADMAP_ROLE_OPTIONS: string[] = [
+  'AI/ML Engineer',
+  'Cybersecurity Analyst',
+  'Data Scientist',
+  'Data Analyst',
+  'Java Backend Engineer',
+  'Full-Stack Developer',
+  'Frontend Engineer',
+  'Backend Engineer',
+  'Cloud/DevOps Engineer',
+  'Mobile App Developer',
+  'QA / Automation Engineer',
+  'Software Development Engineer (SDE)'
+];
+

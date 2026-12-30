@@ -69,6 +69,7 @@ import { parseResumeDocument, sanitizeString, validateDegree, validateGradYear }
 import {
   ROADMAP_TRACKS,
   ROADMAPS_BY_DURATION,
+  ROADMAP_ROLE_OPTIONS,
   RoadmapMilestone,
   RoadmapTrackInfo
 } from './data/roadmapData';
@@ -156,6 +157,7 @@ interface ApplicationRecord {
   company: string;
   location: string;
   workMode: string;
+  ctcBand?: string;
   salaryMin: number;
   salaryMax: number;
   status: 'Saved' | 'Applied' | 'Assessment' | 'Interview' | 'Offer' | 'Rejected';
@@ -655,6 +657,31 @@ export default function App() {
     } catch {}
     return ROADMAPS_BY_DURATION;
   });
+  const [roadmapTracks, setRoadmapTracks] = useState<Record<6 | 12 | 18, RoadmapTrackInfo>>(() => {
+    try {
+      const saved = localStorage.getItem('employiq_roadmap_tracks_v1');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed && parsed[6] && parsed[12] && parsed[18]) {
+          return parsed;
+        }
+      }
+    } catch {}
+    return ROADMAP_TRACKS;
+  });
+  const [roadmapTargetRole, setRoadmapTargetRole] = useState<string>(() => {
+    try {
+      return localStorage.getItem('employiq_roadmap_role_v1') || '';
+    } catch {}
+    return '';
+  });
+  const [roadmapDetectedRole, setRoadmapDetectedRole] = useState<string>('');
+  const [roadmapSkillGaps, setRoadmapSkillGaps] = useState<string[]>([]);
+  const [isGeneratingRoadmap, setIsGeneratingRoadmap] = useState<boolean>(false);
+  const [roadmapError, setRoadmapError] = useState<string | null>(null);
+  const [showRoleSwitcher, setShowRoleSwitcher] = useState<boolean>(false);
+  const [customRoleInput, setCustomRoleInput] = useState<string>('');
+  const lastAutoRoadmapSigRef = useRef<string>('');
   const [roadmapFilter, setRoadmapFilter] = useState<'All' | 'Not Started' | 'In Progress' | 'Completed'>('All');
 
   const roadmap: RoadmapMilestone[] = roadmapsData[activeRoadmapDuration] || roadmapsData[12];
@@ -775,34 +802,7 @@ export default function App() {
   const [chatInput, setChatInput] = useState('');
   const [isAiLoading, setIsAiLoading] = useState(false);
 
-  const [applications, setApplications] = useState<ApplicationRecord[]>([
-    {
-      id: 'APP-101',
-      jobId: 'JOB-101',
-      role: 'Full Stack Software Engineer',
-      company: 'Infosys Core Systems',
-      location: 'Bengaluru, Karnataka',
-      workMode: 'Hybrid',
-      salaryMin: 6.5,
-      salaryMax: 12.0,
-      status: 'Assessment',
-      notes: 'Passed initial resume screening with 80% ATS match score. Coding round scheduled.',
-      updatedAt: '2026-10-22'
-    },
-    {
-      id: 'APP-105',
-      jobId: 'JOB-105',
-      role: 'Backend Systems Developer',
-      company: 'Persistent Systems',
-      location: 'Bengaluru, Karnataka',
-      workMode: 'Remote',
-      salaryMin: 8.5,
-      salaryMax: 15.0,
-      status: 'Applied',
-      notes: 'Application submitted with verified GitHub repository links.',
-      updatedAt: '2026-10-23'
-    }
-  ]);
+  const [applications, setApplications] = useState<ApplicationRecord[]>([]);
 
   const [historyLogs, setHistoryLogs] = useState<AuditLog[]>([
     {
@@ -894,6 +894,20 @@ export default function App() {
   const [recMethod, setRecMethod] = useState<'hybrid' | 'weighted' | 'semantic'>('hybrid');
   const [selectedDomain, setSelectedDomain] = useState<string>('All');
   const [minSalaryFilter, setMinSalaryFilter] = useState<number>(4);
+  const [jobsPool, setJobsPool] = useState<JobPosition[]>(INITIAL_JOBS);
+  const [matchedJobsFromApi, setMatchedJobsFromApi] = useState<Array<
+    JobPosition & {
+      matchedReq: string[];
+      missingReq: string[];
+      matchedPref: string[];
+      weightedScore: number;
+      semanticScore: number;
+      hybridScore: number;
+      matchScore: number;
+    }
+  > | null>(null);
+  const [, setIsLoadingJobs] = useState<boolean>(false);
+  const [, setIsGeneratingDomainJobs] = useState<boolean>(false);
 
   // Helper to apply a persisted progress snapshot to React states & mirror to localStorage
   const applyProgressSnapshot = (
@@ -934,6 +948,25 @@ export default function App() {
       setRoadmapsData(snapshot.roadmapsData);
       try {
         localStorage.setItem('employiq_roadmaps_data_v2', JSON.stringify(snapshot.roadmapsData));
+      } catch {}
+    }
+
+    if (
+      snapshot.roadmapTracks &&
+      snapshot.roadmapTracks[6] &&
+      snapshot.roadmapTracks[12] &&
+      snapshot.roadmapTracks[18]
+    ) {
+      setRoadmapTracks(snapshot.roadmapTracks);
+      try {
+        localStorage.setItem('employiq_roadmap_tracks_v1', JSON.stringify(snapshot.roadmapTracks));
+      } catch {}
+    }
+
+    if (typeof snapshot.roadmapTargetRole === 'string' && snapshot.roadmapTargetRole.trim()) {
+      setRoadmapTargetRole(snapshot.roadmapTargetRole);
+      try {
+        localStorage.setItem('employiq_roadmap_role_v1', snapshot.roadmapTargetRole);
       } catch {}
     }
 
@@ -993,10 +1026,6 @@ export default function App() {
       } catch {}
     }
 
-    if (Array.isArray(snapshot.applications)) {
-      setApplications(snapshot.applications);
-    }
-
     try {
       localStorage.setItem(`employiq_progress_${userId}`, JSON.stringify(snapshot));
     } catch {}
@@ -1021,6 +1050,7 @@ export default function App() {
       }
       const query = email ? `?email=${encodeURIComponent(email)}` : '';
       const res = await fetch(`/api/progress/${encodeURIComponent(effectiveId)}${query}`, {
+        credentials: 'same-origin',
         headers,
       });
       if (res.ok) {
@@ -1060,8 +1090,59 @@ export default function App() {
         setIsGeminiActive(false);
       });
 
-    const initialId = currentUser?.id || currentUser?.email || 'guest';
-    hydrateProgressFromServer(initialId, currentUser?.email, null, currentUser?.name);
+    // Restore & verify authenticated session from HttpOnly cookie via GET /api/auth/me
+    const restoreSession = async () => {
+      try {
+        const res = await fetch('/api/auth/me', {
+          method: 'GET',
+          credentials: 'same-origin',
+        });
+
+        if (res.ok) {
+          const data = await res.json();
+          if (data?.success && data?.user) {
+            const verifiedUser: AuthenticatedUser = {
+              id: data.user.user_id || data.user.id,
+              name: data.user.full_name || data.user.name || 'Candidate',
+              email: data.user.email,
+              role: data.user.role === 'admin' ? 'admin' : 'candidate',
+              joinedAt: data.user.joinedAt || new Date().toISOString().slice(0, 10),
+            };
+            localStorage.setItem('employiq_current_user', JSON.stringify(verifiedUser));
+            setCurrentUser(verifiedUser);
+            if (verifiedUser.role === 'admin') {
+              hasHydratedRef.current = true;
+            } else {
+              await hydrateProgressFromServer(
+                verifiedUser.id,
+                verifiedUser.email,
+                null,
+                verifiedUser.name
+              );
+            }
+            return;
+          }
+        }
+
+        if (res.status === 401) {
+          localStorage.removeItem('employiq_current_user');
+          setAuthToken(null);
+          setCurrentUser(null);
+          skipNextSyncRef.current = true;
+          hasHydratedRef.current = false;
+          return;
+        }
+      } catch {
+        // Transient network error: fall back to cached progress hydration below
+      }
+
+      if (currentUser?.id || currentUser?.email) {
+        const initialId = currentUser.id || currentUser.email;
+        hydrateProgressFromServer(initialId, currentUser.email, null, currentUser.name);
+      }
+    };
+
+    restoreSession();
   }, []);
 
   // Poll Assessments localStorage history while Assessments tab is active
@@ -1221,60 +1302,266 @@ export default function App() {
   const readiness = calculateReadinessScore();
 
   // --------------------------------------------------------------------------
-  // Job Match Scoring
+  // Job Match Scoring (Dynamic Multi-Domain SQLite Pool + Backend TF-IDF Hybrid)
   // --------------------------------------------------------------------------
-  const scoredJobs = INITIAL_JOBS.map((job) => {
-    const candSkillSet = new Set(profile.skills.map((s) => s.toLowerCase()));
-    const matchedReq = job.requiredSkills.filter((s) => candSkillSet.has(s.toLowerCase()));
-    const missingReq = job.requiredSkills.filter((s) => !candSkillSet.has(s.toLowerCase()));
-    const matchedPref = job.preferredSkills.filter((s) => candSkillSet.has(s.toLowerCase()));
+  const availableJobsPool = jobsPool.length > 0 ? jobsPool : INITIAL_JOBS;
 
-    if (profile.skills.length === 0) {
-      return {
-        ...job,
-        matchedReq: [],
-        missingReq: job.requiredSkills,
-        matchedPref: [],
-        weightedScore: 0,
-        semanticScore: 0,
-        hybridScore: 0,
-        matchScore: 0
-      };
+  const CLIENT_SKILL_ALIASES: Record<string, string> = {
+    js: 'javascript',
+    ts: 'typescript',
+    py: 'python',
+    ml: 'machine learning',
+    dl: 'deep learning',
+    cv: 'computer vision',
+    k8s: 'kubernetes',
+    cicd: 'ci/cd',
+    'ci cd': 'ci/cd',
+    rest: 'rest api',
+    'rest apis': 'rest api',
+    sklearn: 'scikit-learn',
+    tf: 'tensorflow',
+    hf: 'huggingface',
+    postgres: 'postgresql',
+    powerbi: 'power bi',
+    pentest: 'penetration testing',
+    spring: 'spring boot',
+    node: 'node.js',
+    nodejs: 'node.js',
+    reactjs: 'react',
+    nextjs: 'next.js',
+    golang: 'go',
+  };
+
+  const normalizeClientSkill = (raw: string): string => {
+    const cleaned = raw.trim().toLowerCase().replace(/\s+/g, ' ');
+    return CLIENT_SKILL_ALIASES[cleaned] || cleaned;
+  };
+
+  const fetchJobsPool = async () => {
+    try {
+      const res = await fetch('/api/jobs', { credentials: 'same-origin' });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data?.success && Array.isArray(data.jobs) && data.jobs.length > 0) {
+        setJobsPool(data.jobs);
+      }
+    } catch {
+      // Keep fallback pool if backend temporarily unreachable
     }
+  };
 
-    const weightedScore = Math.min(
-      100,
-      Math.round(
-        (matchedReq.length / Math.max(1, job.requiredSkills.length)) * 60 +
-        (matchedPref.length / Math.max(1, job.preferredSkills.length)) * 20 +
-        (profile.interests && job.domain.toLowerCase().includes(profile.interests.toLowerCase()) ? 10 : 4) +
-        (profile.experience === 'Experienced' ? 10 : profile.experience === 'Intermediate' ? 7 : 4)
-      )
-    );
+  const refreshMatchedJobs = async (opts?: {
+    methodOverride?: 'hybrid' | 'weighted' | 'semantic';
+    profileOverride?: UserProfile;
+    resumeTextOverride?: string;
+    targetRoleOverride?: string;
+  }) => {
+    const activeProfile = opts?.profileOverride || profile;
+    const activeResume = opts?.resumeTextOverride !== undefined ? opts.resumeTextOverride : customResumeText;
+    const activeRole = opts?.targetRoleOverride !== undefined ? opts.targetRoleOverride : roadmapTargetRole;
+    const activeMethod = opts?.methodOverride || recMethod;
 
-    const semanticScore = Math.min(
-      100,
-      Math.max(15, Math.round(weightedScore * 0.85 + (matchedReq.length > 0 ? 12 : 0)))
-    );
+    setIsLoadingJobs(true);
+    try {
+      const res = await fetch('/api/jobs/match', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          method: activeMethod,
+          targetRole: activeRole || undefined,
+          resumeText: activeResume,
+          profile: {
+            name: activeProfile.name,
+            education: activeProfile.education,
+            field: activeProfile.field,
+            interests: activeProfile.interests,
+            experience: activeProfile.experience,
+            skills: activeProfile.skills,
+            skillsText: activeProfile.skillsText,
+            projects: activeProfile.projects,
+            certifications: activeProfile.certifications,
+          },
+        }),
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data?.success && Array.isArray(data.jobs)) {
+        setMatchedJobsFromApi(data.jobs);
+        setJobsPool(data.jobs);
+      }
+    } catch {
+      // Keep local fallback evaluation when offline
+    } finally {
+      setIsLoadingJobs(false);
+    }
+  };
 
-    const hybridScore = Math.round(weightedScore * 0.65 + semanticScore * 0.35);
+  const generateJobsForRole = async (opts?: {
+    targetRole?: string;
+    profileOverride?: UserProfile;
+    resumeTextOverride?: string;
+  }) => {
+    const activeProfile = opts?.profileOverride || profile;
+    const activeResume = opts?.resumeTextOverride !== undefined ? opts.resumeTextOverride : customResumeText;
+    const activeRole = opts?.targetRole !== undefined ? opts.targetRole : roadmapTargetRole;
 
-    return {
-      ...job,
-      matchedReq,
-      missingReq,
-      matchedPref,
-      weightedScore,
-      semanticScore,
-      hybridScore,
-      matchScore:
-        recMethod === 'hybrid'
-          ? hybridScore
-          : recMethod === 'weighted'
-          ? weightedScore
-          : semanticScore
-    };
-  })
+    setMatchedJobsFromApi(null);
+    setIsGeneratingDomainJobs(true);
+    try {
+      const res = await fetch('/api/jobs/generate-for-role', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          method: recMethod,
+          targetRole: activeRole || undefined,
+          resumeText: activeResume,
+          profile: {
+            name: activeProfile.name,
+            education: activeProfile.education,
+            field: activeProfile.field,
+            interests: activeProfile.interests,
+            experience: activeProfile.experience,
+            skills: activeProfile.skills,
+            skillsText: activeProfile.skillsText,
+            projects: activeProfile.projects,
+            certifications: activeProfile.certifications,
+          },
+        }),
+      });
+      if (!res.ok) {
+        await refreshMatchedJobs({
+          profileOverride: activeProfile,
+          resumeTextOverride: activeResume,
+          targetRoleOverride: activeRole,
+        });
+        return;
+      }
+      const data = await res.json();
+      if (data?.success && Array.isArray(data.jobs)) {
+        setMatchedJobsFromApi(data.jobs);
+        setJobsPool(data.jobs);
+      } else {
+        await refreshMatchedJobs({
+          profileOverride: activeProfile,
+          resumeTextOverride: activeResume,
+          targetRoleOverride: activeRole,
+        });
+      }
+    } catch {
+      await refreshMatchedJobs({
+        profileOverride: activeProfile,
+        resumeTextOverride: activeResume,
+        targetRoleOverride: activeRole,
+      });
+    } finally {
+      setIsGeneratingDomainJobs(false);
+    }
+  };
+
+  useEffect(() => {
+    fetchJobsPool();
+  }, []);
+
+  useEffect(() => {
+    if (showThankYouScreen || currentUser?.role === 'admin') return;
+    if (activeTab !== 'jobs' && matchedJobsFromApi !== null) return;
+    refreshMatchedJobs();
+  }, [
+    activeTab,
+    showThankYouScreen,
+    currentUser?.role,
+    recMethod,
+    selectedDomain,
+    minSalaryFilter,
+    roadmapTargetRole,
+    profile.skills,
+    profile.field,
+    profile.interests,
+    profile.experience,
+    customResumeText,
+  ]);
+
+  const baseScoredJobs = matchedJobsFromApi
+    ? matchedJobsFromApi.map((job) => ({
+        ...job,
+        matchScore:
+          recMethod === 'hybrid'
+            ? job.hybridScore
+            : recMethod === 'weighted'
+            ? job.weightedScore
+            : job.semanticScore,
+      }))
+    : availableJobsPool.map((job) => {
+        const candSkillSet = new Set<string>();
+        for (const s of profile.skills) {
+          const norm = normalizeClientSkill(s);
+          if (norm) candSkillSet.add(norm);
+        }
+        if (customResumeText) {
+          const lowerResume = customResumeText.toLowerCase();
+          for (const skill of [...job.requiredSkills, ...job.preferredSkills]) {
+            const norm = normalizeClientSkill(skill);
+            if (norm && lowerResume.includes(norm)) candSkillSet.add(norm);
+          }
+          for (const [alias, canonical] of Object.entries(CLIENT_SKILL_ALIASES)) {
+            if (new RegExp(`\\b${alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(lowerResume)) {
+              candSkillSet.add(canonical);
+            }
+          }
+        }
+
+        const matchedReq = job.requiredSkills.filter((s) => candSkillSet.has(normalizeClientSkill(s)));
+        const missingReq = job.requiredSkills.filter((s) => !candSkillSet.has(normalizeClientSkill(s)));
+        const matchedPref = job.preferredSkills.filter((s) => candSkillSet.has(normalizeClientSkill(s)));
+
+        if (candSkillSet.size === 0) {
+          return {
+            ...job,
+            matchedReq: [],
+            missingReq: job.requiredSkills,
+            matchedPref: [],
+            weightedScore: 0,
+            semanticScore: 0,
+            hybridScore: 0,
+            matchScore: 0,
+          };
+        }
+
+        const weightedScore = Math.min(
+          100,
+          Math.round(
+            (matchedReq.length / Math.max(1, job.requiredSkills.length)) * 60 +
+              (matchedPref.length / Math.max(1, job.preferredSkills.length)) * 20 +
+              (profile.interests && job.domain.toLowerCase().includes(profile.interests.toLowerCase()) ? 10 : 4) +
+              (profile.experience === 'Experienced' ? 10 : profile.experience === 'Intermediate' ? 7 : 4)
+          )
+        );
+        const semanticScore = Math.min(
+          100,
+          Math.max(10, Math.round((matchedReq.length / Math.max(1, job.requiredSkills.length)) * 75 + (matchedPref.length > 0 ? 15 : 5)))
+        );
+        const hybridScore = Math.round(weightedScore * 0.65 + semanticScore * 0.35);
+
+        return {
+          ...job,
+          matchedReq,
+          missingReq,
+          matchedPref,
+          weightedScore,
+          semanticScore,
+          hybridScore,
+          matchScore:
+            recMethod === 'hybrid'
+              ? hybridScore
+              : recMethod === 'weighted'
+              ? weightedScore
+              : semanticScore,
+        };
+      });
+
+  const scoredJobs = baseScoredJobs
     .filter((j) => (selectedDomain === 'All' ? true : j.domain === selectedDomain))
     .filter((j) => j.maxLpa >= minSalaryFilter)
     .sort((a, b) => b.matchScore - a.matchScore);
@@ -1292,6 +1579,8 @@ export default function App() {
     const snapshot = {
       profile,
       roadmapsData,
+      roadmapTracks,
+      roadmapTargetRole,
       activeRoadmapDuration,
       isRoadmapConfirmed,
       atsAuditResult,
@@ -1300,7 +1589,6 @@ export default function App() {
       customJdText,
       aptitudeScores,
       interviewAttempts,
-      applications,
       placementHealthScore: readiness.totalScore,
     };
 
@@ -1329,6 +1617,7 @@ export default function App() {
 
       fetch(`/api/progress/${encodeURIComponent(effectiveUserId)}`, {
         method: 'POST',
+        credentials: 'same-origin',
         headers,
         body: JSON.stringify({
           email: currentUser?.email || '',
@@ -1349,6 +1638,8 @@ export default function App() {
     showThankYouScreen,
     profile,
     roadmapsData,
+    roadmapTracks,
+    roadmapTargetRole,
     activeRoadmapDuration,
     isRoadmapConfirmed,
     atsAuditResult,
@@ -1357,8 +1648,146 @@ export default function App() {
     customJdText,
     aptitudeScores,
     interviewAttempts,
-    applications,
   ]);
+
+  // --------------------------------------------------------------------------
+  // PER-USER APPLICATION TRACKER API SYNC (SQLite)
+  // --------------------------------------------------------------------------
+  const buildAppAuthHeaders = (includeJson = false): Record<string, string> => {
+    const headers: Record<string, string> = {};
+    if (includeJson) headers['Content-Type'] = 'application/json';
+    if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+    return headers;
+  };
+
+  const fetchApplications = async () => {
+    if (!currentUser?.id || currentUser.role === 'admin') {
+      setApplications([]);
+      return;
+    }
+    try {
+      const res = await fetch('/api/applications', {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: buildAppAuthHeaders(false),
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data?.success && Array.isArray(data.applications)) {
+        setApplications(data.applications);
+      }
+    } catch {
+      // Preserve current state on transient network failure
+    }
+  };
+
+  useEffect(() => {
+    if (!currentUser?.id || currentUser.role === 'admin' || showThankYouScreen) {
+      if (!currentUser?.id) setApplications([]);
+      return;
+    }
+    fetchApplications();
+  }, [currentUser?.id, currentUser?.role, showThankYouScreen]);
+
+  const handleSaveApplication = async (job: JobPosition & { matchScore?: number }) => {
+    const isLocalDup = applications.some(
+      (a) =>
+        a.role.trim().toLowerCase() === job.role.trim().toLowerCase() &&
+        a.company.trim().toLowerCase() === job.company.trim().toLowerCase()
+    );
+    if (isLocalDup) {
+      setActiveTab('applications');
+      return;
+    }
+    try {
+      const res = await fetch('/api/applications', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: buildAppAuthHeaders(true),
+        body: JSON.stringify({
+          jobId: job.id,
+          role: job.role,
+          company: job.company,
+          location: job.location,
+          workMode: job.workMode,
+          salaryMin: job.minLpa,
+          salaryMax: job.maxLpa,
+          ctcBand: `${job.minLpa} - ${job.maxLpa} LPA`,
+          status: 'Saved',
+          notes:
+            typeof job.matchScore === 'number'
+              ? `Saved from Job Intelligence (Match Score: ${job.matchScore})`
+              : 'Saved from Job Intelligence',
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.success && data.application) {
+        setApplications((prev) => [data.application, ...prev]);
+        setActiveTab('applications');
+        return;
+      }
+      if (res.status === 409) {
+        setActiveTab('applications');
+        return;
+      }
+    } catch {
+      // Fall through cleanly without mutating state on failed save
+    }
+  };
+
+  const handleUpdateApplication = async (
+    id: string,
+    patch: { status?: ApplicationRecord['status']; notes?: string }
+  ) => {
+    const prevSnapshot = applications;
+    setApplications((prev) =>
+      prev.map((a) =>
+        a.id === id
+          ? {
+              ...a,
+              ...(patch.status !== undefined ? { status: patch.status } : {}),
+              ...(patch.notes !== undefined ? { notes: patch.notes } : {}),
+              updatedAt: new Date().toISOString(),
+            }
+          : a
+      )
+    );
+    try {
+      const res = await fetch(`/api/applications/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        credentials: 'same-origin',
+        headers: buildAppAuthHeaders(true),
+        body: JSON.stringify(patch),
+      });
+      if (!res.ok) {
+        setApplications(prevSnapshot);
+        return;
+      }
+      const data = await res.json().catch(() => null);
+      if (data?.success && data.application) {
+        setApplications((prev) => prev.map((a) => (a.id === id ? data.application : a)));
+      }
+    } catch {
+      setApplications(prevSnapshot);
+    }
+  };
+
+  const handleDeleteApplication = async (id: string) => {
+    const prevSnapshot = applications;
+    setApplications((prev) => prev.filter((a) => a.id !== id));
+    try {
+      const res = await fetch(`/api/applications/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        credentials: 'same-origin',
+        headers: buildAppAuthHeaders(false),
+      });
+      if (!res.ok) {
+        setApplications(prevSnapshot);
+      }
+    } catch {
+      setApplications(prevSnapshot);
+    }
+  };
 
   // --------------------------------------------------------------------------
   // AUTHENTICATION HANDLERS
@@ -1399,8 +1828,11 @@ export default function App() {
             joinedAt: data.user.joinedAt || new Date().toISOString().slice(0, 10),
           };
           localStorage.setItem(`employiq_user_${cleanEmail}`, JSON.stringify(authenticated));
+        } else {
+          setLoginError(data?.error || 'Invalid email or password.');
+          return;
         }
-      } else if (res.status >= 400 && res.status < 500) {
+      } else {
         let errMessage = 'Invalid email or password.';
         try {
           const errData = await res.json();
@@ -1410,34 +1842,13 @@ export default function App() {
         return;
       }
     } catch {
-      // Offline / network error fallback below
+      setLoginError('Unable to reach authentication server. Please try again.');
+      return;
     }
 
     if (!authenticated) {
-      const existingUserStr = localStorage.getItem(`employiq_user_${cleanEmail}`);
-      let fallbackUser: AuthenticatedUser | null = null;
-      if (existingUserStr) {
-        try {
-          const parsed = JSON.parse(existingUserStr);
-          if (parsed && parsed.email) {
-            fallbackUser = {
-              ...(parsed as AuthenticatedUser),
-              role: 'candidate',
-            };
-          }
-        } catch {}
-      }
-      if (!fallbackUser) {
-        fallbackUser = {
-          id: `USR-${Math.floor(1000 + Math.random() * 9000)}`,
-          name: rawName,
-          email: cleanEmail,
-          role: userRole,
-          joinedAt: new Date().toISOString().slice(0, 10)
-        };
-        localStorage.setItem(`employiq_user_${cleanEmail}`, JSON.stringify(fallbackUser));
-      }
-      authenticated = fallbackUser;
+      setLoginError('Invalid email or password.');
+      return;
     }
 
     if (syncTimerRef.current) {
@@ -1522,8 +1933,9 @@ export default function App() {
     let receivedToken: string | null = null;
 
     try {
-      const res = await fetch('/api/auth/register', {
+      const res = await fetch('/api/auth/signup', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           full_name: registerName.trim(),
@@ -1544,8 +1956,11 @@ export default function App() {
             role: data.user.role === 'admin' ? 'admin' : 'candidate',
             joinedAt: data.user.joinedAt || new Date().toISOString().slice(0, 10),
           };
+        } else {
+          setRegisterError(data?.error || 'Unable to create account.');
+          return;
         }
-      } else if (res.status >= 400 && res.status < 500) {
+      } else {
         let errMessage = 'Unable to create account.';
         try {
           const errData = await res.json();
@@ -1555,17 +1970,13 @@ export default function App() {
         return;
       }
     } catch {
-      // Offline / network error fallback below
+      setRegisterError('Unable to reach authentication server. Please try again.');
+      return;
     }
 
     if (!newUser) {
-      newUser = {
-        id: `USR-${Math.floor(1000 + Math.random() * 9000)}`,
-        name: registerName.trim(),
-        email: cleanEmail,
-        role: 'candidate',
-        joinedAt: new Date().toISOString().slice(0, 10)
-      };
+      setRegisterError('Unable to create account.');
+      return;
     }
 
     if (syncTimerRef.current) {
@@ -1694,6 +2105,21 @@ export default function App() {
     setCustomResumeText('');
     setAtsAuditResult(null);
     setResumeReconciled(false);
+    setRoadmapTracks(ROADMAP_TRACKS);
+    setRoadmapsData(ROADMAPS_BY_DURATION);
+    setRoadmapTargetRole('');
+    setRoadmapDetectedRole('');
+    setRoadmapSkillGaps([]);
+    setRoadmapError(null);
+    setShowRoleSwitcher(false);
+    setMatchedJobsFromApi(null);
+    setApplications([]);
+    lastAutoRoadmapSigRef.current = '';
+    try {
+      localStorage.removeItem('employiq_roadmap_tracks_v1');
+      localStorage.removeItem('employiq_roadmap_role_v1');
+      localStorage.removeItem('employiq_roadmaps_data_v2');
+    } catch {}
     setShowThankYouScreen(true);
     setAuthView('welcome');
   };
@@ -1929,6 +2355,180 @@ export default function App() {
     } catch {}
   };
 
+  const applyGeneratedRoadmapPayload = (data: any) => {
+    if (data?.tracks && data.tracks[6] && data.tracks[12] && data.tracks[18]) {
+      setRoadmapTracks(data.tracks);
+      try {
+        localStorage.setItem('employiq_roadmap_tracks_v1', JSON.stringify(data.tracks));
+      } catch {}
+    }
+    if (data?.roadmaps && data.roadmaps[6] && data.roadmaps[12] && data.roadmaps[18]) {
+      setRoadmapsData(data.roadmaps);
+      try {
+        localStorage.setItem('employiq_roadmaps_data_v2', JSON.stringify(data.roadmaps));
+      } catch {}
+    }
+    if (typeof data?.targetRole === 'string' && data.targetRole.trim()) {
+      setRoadmapTargetRole(data.targetRole);
+      try {
+        localStorage.setItem('employiq_roadmap_role_v1', data.targetRole);
+      } catch {}
+    }
+    if (typeof data?.detectedRole === 'string') {
+      setRoadmapDetectedRole(data.detectedRole);
+    }
+    if (Array.isArray(data?.skillGaps)) {
+      setRoadmapSkillGaps(data.skillGaps);
+    }
+  };
+
+  const clearStaleRoadmapCache = () => {
+    setRoadmapSkillGaps([]);
+    setRoadmapDetectedRole('');
+    setRoadmapTracks(ROADMAP_TRACKS);
+    setRoadmapsData(ROADMAPS_BY_DURATION);
+    try {
+      localStorage.removeItem('employiq_roadmap_tracks_v1');
+      localStorage.removeItem('employiq_roadmap_role_v1');
+      localStorage.removeItem('employiq_roadmaps_data_v2');
+    } catch {}
+  };
+
+  const isHardcodedSdeTracks = (tracks: Record<6 | 12 | 18, RoadmapTrackInfo> | null | undefined): boolean => {
+    if (!tracks?.[12]) return true;
+    const deliverables = tracks[12].expectedDeliverables || [];
+    const categories = (tracks[12].topicsSummary || []).map((t) => t.category || '');
+    return (
+      deliverables.some((d) => d.includes('Over 90 LeetCode problems')) ||
+      (categories.includes('Phase 3: Database Engineering') && categories.includes('Phase 4: Web Stack & Caching'))
+    );
+  };
+
+  const generateRoleRoadmap = async (opts?: {
+    targetRole?: string;
+    forceRegenerate?: boolean;
+    clearPrevious?: boolean;
+    profileOverride?: UserProfile;
+    resumeTextOverride?: string;
+  }) => {
+    if (currentUser?.role === 'admin') return;
+
+    const shouldClearStale = Boolean(opts?.forceRegenerate || opts?.clearPrevious || opts?.targetRole);
+    if (shouldClearStale) {
+      clearStaleRoadmapCache();
+      setRoadmapTargetRole(opts?.targetRole || '');
+      if (opts?.targetRole) {
+        setMatchedJobsFromApi(null);
+        generateJobsForRole({
+          targetRole: opts.targetRole,
+          profileOverride: opts?.profileOverride,
+          resumeTextOverride: opts?.resumeTextOverride,
+        });
+      }
+    }
+
+    setIsGeneratingRoadmap(true);
+    setRoadmapError(null);
+
+    const activeProfile = opts?.profileOverride || profile;
+    const activeResume = opts?.resumeTextOverride !== undefined ? opts.resumeTextOverride : customResumeText;
+    const missingSkills = atsAuditResult?.missingHardSkills || [];
+
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (authToken) {
+        headers['Authorization'] = `Bearer ${authToken}`;
+      }
+      if (shouldClearStale) {
+        await fetch('/api/roadmap', {
+          method: 'DELETE',
+          credentials: 'same-origin',
+          headers,
+        }).catch(() => {});
+      }
+      const res = await fetch('/api/roadmap/generate', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers,
+        body: JSON.stringify({
+          targetRole: opts?.targetRole || undefined,
+          forceRegenerate: Boolean(opts?.forceRegenerate),
+          clearPrevious: Boolean(opts?.clearPrevious || shouldClearStale),
+          profile: {
+            name: activeProfile.name,
+            education: activeProfile.education,
+            field: activeProfile.field,
+            interests: activeProfile.interests,
+            experience: activeProfile.experience,
+            skills: activeProfile.skills,
+            projects: activeProfile.projects,
+            certifications: activeProfile.certifications,
+          },
+          resumeText: activeResume,
+          missingSkills,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.success) {
+        lastAutoRoadmapSigRef.current = '';
+        setRoadmapError(data?.error || 'Could not generate role-specific roadmap.');
+        return;
+      }
+      applyGeneratedRoadmapPayload(data);
+      setShowRoleSwitcher(false);
+      setCustomRoleInput('');
+    } catch {
+      lastAutoRoadmapSigRef.current = '';
+      setRoadmapError('Network error while generating your role-specific roadmap.');
+    } finally {
+      setIsGeneratingRoadmap(false);
+    }
+  };
+
+  // Auto-load cached SQLite roadmap or generate for detected resume/profile role when viewing Roadmap tab
+  useEffect(() => {
+    if (activeTab !== 'roadmap' || currentUser?.role === 'admin') return;
+    if (isGeneratingRoadmap) return;
+
+    const hasProfileSignal =
+      profile.skills.length > 0 ||
+      Boolean(profile.field && !profile.field.toLowerCase().includes('not present')) ||
+      Boolean(profile.interests && !profile.interests.toLowerCase().includes('not present')) ||
+      customResumeText.trim().length >= 30;
+
+    if (!hasProfileSignal) return;
+
+    const sig = `${currentUser?.id || 'guest'}|${profile.field}|${profile.interests}|${profile.skills.slice(0, 12).join(',')}|${customResumeText.length}`;
+    if (lastAutoRoadmapSigRef.current === sig && !isHardcodedSdeTracks(roadmapTracks)) return;
+    if (lastAutoRoadmapSigRef.current === sig && roadmapTargetRole.toLowerCase().includes('sde')) return;
+    lastAutoRoadmapSigRef.current = sig;
+
+    const syncRoleRoadmap = async () => {
+      try {
+        const headers: Record<string, string> = {};
+        if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+        const cacheRes = await fetch('/api/roadmap', {
+          method: 'GET',
+          credentials: 'same-origin',
+          headers,
+        });
+        if (cacheRes.ok) {
+          const cacheData = await cacheRes.json();
+          if (cacheData?.success && cacheData?.found) {
+            applyGeneratedRoadmapPayload(cacheData);
+            return;
+          }
+        }
+      } catch {}
+
+      if (!roadmapTargetRole || isHardcodedSdeTracks(roadmapTracks)) {
+        generateRoleRoadmap({ forceRegenerate: false, clearPrevious: false });
+      }
+    };
+
+    syncRoleRoadmap();
+  }, [activeTab, currentUser?.id, profile.field, profile.interests, profile.skills, customResumeText]);
+
   const completedMilestones = roadmap.filter((r) => r.status === 'Completed').length;
   const inProgressMilestones = roadmap.filter((r) => r.status === 'In Progress').length;
   const roadmapProgressPct = Math.max(0, Math.round((completedMilestones / Math.max(roadmap.length, 1)) * 100));
@@ -2091,6 +2691,22 @@ export default function App() {
       },
       ...prev
     ]);
+
+    // Automatically regenerate role-specific Learning Roadmaps for the newly uploaded resume
+    const effectiveResumeForRoadmap =
+      parsedPreviewModal.rawText && parsedPreviewModal.rawText.length >= 20
+        ? parsedPreviewModal.rawText
+        : `${updated.name} | ${updated.education} | ${updated.location}\nSkills: ${updated.skills.join(', ')}\nProjects: ${updated.projects.join('; ')}\nCertifications: ${updated.certifications.join('; ')}`;
+    lastAutoRoadmapSigRef.current = `${currentUser?.id || ''}|${updated.field}|${updated.interests}|${updated.skills.slice(0, 12).join(',')}|${effectiveResumeForRoadmap.length}`;
+    generateRoleRoadmap({
+      forceRegenerate: true,
+      profileOverride: updated,
+      resumeTextOverride: effectiveResumeForRoadmap,
+    });
+    generateJobsForRole({
+      profileOverride: updated,
+      resumeTextOverride: effectiveResumeForRoadmap,
+    });
   };
 
   // --------------------------------------------------------------------------
@@ -3643,27 +4259,144 @@ Candidate response articulates database transaction isolation and distributed co
                 /* ------------------------------------------------------------- */
                 <div className="space-y-6">
                   {/* Top Intro Header */}
-                  <div className="bg-white rounded-xl border border-slate-200 p-6 shadow-xs flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
-                    <div>
-                      <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-purple-50 text-purple-700 border border-purple-200 text-[11px] font-bold mb-2">
-                        <Compass className="w-3.5 h-3.5" />
-                        <span>Personalized Placement Preparation Tracks</span>
+                  <div className="bg-white rounded-xl border border-slate-200 p-6 shadow-xs space-y-4">
+                    <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+                      <div>
+                        <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-purple-50 text-purple-700 border border-purple-200 text-[11px] font-bold mb-2">
+                          <Compass className="w-3.5 h-3.5" />
+                          <span>Personalized Placement Preparation Tracks</span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2.5">
+                          <h1 className="text-xl font-bold text-slate-900">Learning Roadmap</h1>
+                          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-purple-100 text-purple-800 border border-purple-300 text-[11px] font-extrabold">
+                            <Sparkles className="w-3 h-3" />
+                            <span>
+                              {isGeneratingRoadmap
+                                ? 'Generating Role Tracks...'
+                                : (roadmapTargetRole || roadmapDetectedRole || 'SDE (Default)')}
+                            </span>
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-500 mt-0.5">
+                          Choose your preparation track based on target timeline and urgency. Select a duration to inspect the curriculum topics, then click Proceed to activate your tracker.
+                        </p>
                       </div>
-                      <h1 className="text-xl font-bold text-slate-900">Learning Roadmap</h1>
-                      <p className="text-xs text-slate-500 mt-0.5">
-                        Choose your preparation track based on target timeline and urgency. Select a duration to inspect the curriculum topics, then click Proceed to activate your tracker.
-                      </p>
+
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setShowRoleSwitcher((prev) => !prev)}
+                          disabled={isGeneratingRoadmap}
+                          className="px-3 py-1.5 rounded-lg border border-slate-300 text-slate-700 bg-white hover:bg-slate-50 text-xs font-bold flex items-center gap-1.5 transition shrink-0 disabled:opacity-60"
+                        >
+                          <RefreshCw className={`w-3.5 h-3.5 text-purple-600 ${isGeneratingRoadmap ? 'animate-spin' : ''}`} />
+                          <span>Switch / Refresh Role</span>
+                        </button>
+
+                        {/* Quick jump to previously confirmed tracker if user wants to return */}
+                        {activeRoadmapDuration && (
+                          <button
+                            onClick={() => setIsRoadmapConfirmed(true)}
+                            className="px-3 py-1.5 rounded-lg border border-slate-300 text-slate-700 bg-white hover:bg-slate-50 text-xs font-bold flex items-center gap-1.5 transition shrink-0"
+                          >
+                            <span>Go to Active Tracker ({activeRoadmapDuration}W)</span>
+                            <ChevronRight className="w-3.5 h-3.5 text-slate-500" />
+                          </button>
+                        )}
+                      </div>
                     </div>
 
-                    {/* Quick jump to previously confirmed tracker if user wants to return */}
-                    {activeRoadmapDuration && (
-                      <button
-                        onClick={() => setIsRoadmapConfirmed(true)}
-                        className="px-3 py-1.5 rounded-lg border border-slate-300 text-slate-700 bg-white hover:bg-slate-50 text-xs font-bold flex items-center gap-1.5 transition shrink-0"
-                      >
-                        <span>Go to Active Tracker ({activeRoadmapDuration}W)</span>
-                        <ChevronRight className="w-3.5 h-3.5 text-slate-500" />
-                      </button>
+                    {roadmapError && (
+                      <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-700 text-xs font-medium flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <AlertCircle className="w-4 h-4 shrink-0" />
+                          <span>{roadmapError}</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setRoadmapError(null)}
+                          className="text-red-500 hover:text-red-700"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    )}
+
+                    {showRoleSwitcher && (
+                      <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-bold text-slate-700">
+                            Switch Target Role or Refresh Curriculum from Resume
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => generateRoleRoadmap({ forceRegenerate: true, clearPrevious: true })}
+                            disabled={isGeneratingRoadmap}
+                            className="px-3 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold flex items-center gap-1.5 transition disabled:opacity-60"
+                          >
+                            <RefreshCw className={`w-3.5 h-3.5 ${isGeneratingRoadmap ? 'animate-spin' : ''}`} />
+                            <span>Auto-Detect &amp; Refresh</span>
+                          </button>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {ROADMAP_ROLE_OPTIONS.map((roleOpt) => {
+                            const isCurrent =
+                              (roadmapTargetRole || roadmapDetectedRole).toLowerCase() === roleOpt.toLowerCase();
+                            return (
+                              <button
+                                key={roleOpt}
+                                type="button"
+                                disabled={isGeneratingRoadmap}
+                                onClick={() => generateRoleRoadmap({ targetRole: roleOpt, forceRegenerate: true, clearPrevious: true })}
+                                className={`px-2.5 py-1 rounded-full text-[11px] font-bold border transition disabled:opacity-60 ${
+                                  isCurrent
+                                    ? 'bg-purple-600 text-white border-purple-600'
+                                    : 'bg-white text-slate-700 border-slate-200 hover:border-purple-300 hover:text-purple-700'
+                                }`}
+                              >
+                                {roleOpt}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            if (customRoleInput.trim()) {
+                              generateRoleRoadmap({ targetRole: customRoleInput.trim(), forceRegenerate: true, clearPrevious: true });
+                            }
+                          }}
+                          className="flex flex-col sm:flex-row gap-2"
+                        >
+                          <input
+                            type="text"
+                            value={customRoleInput}
+                            onChange={(e) => setCustomRoleInput(e.target.value)}
+                            placeholder="Or type a custom target role (e.g., Embedded Systems Engineer)"
+                            className="flex-1 px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-purple-500/30 focus:border-purple-500"
+                          />
+                          <button
+                            type="submit"
+                            disabled={isGeneratingRoadmap || !customRoleInput.trim()}
+                            className="px-4 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold transition disabled:opacity-60 shrink-0"
+                          >
+                            Generate Custom Role
+                          </button>
+                        </form>
+                        {roadmapSkillGaps.length > 0 && (
+                          <div className="pt-1 flex flex-wrap items-center gap-1.5">
+                            <span className="text-[10px] font-bold text-slate-400 uppercase">Priority Skill Gaps:</span>
+                            {roadmapSkillGaps.slice(0, 6).map((gap, gIdx) => (
+                              <span
+                                key={gIdx}
+                                className="text-[10px] bg-white border border-purple-200 text-purple-700 px-2 py-0.5 rounded font-semibold"
+                              >
+                                {gap}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
                     )}
                   </div>
 
@@ -3678,9 +4411,9 @@ Candidate response articulates database transaction isolation and distributed co
 
                     <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                       {([6, 12, 18] as const).map((duration) => {
-                        const track = ROADMAP_TRACKS[duration];
+                        const track = roadmapTracks[duration] || ROADMAP_TRACKS[duration];
                         const isSelected = selectedRoadmapDuration === duration;
-                        const milestoneCount = ROADMAPS_BY_DURATION[duration].length;
+                        const milestoneCount = (roadmapsData[duration] || ROADMAPS_BY_DURATION[duration]).length;
                         return (
                           <div
                             key={duration}
@@ -3761,8 +4494,9 @@ Candidate response articulates database transaction isolation and distributed co
 
                   {/* Step 2: Learning Topics Description of Selected Card */}
                   {(() => {
-                    const selectedTrack = ROADMAP_TRACKS[selectedRoadmapDuration];
-                    const selectedMilestones = ROADMAPS_BY_DURATION[selectedRoadmapDuration];
+                    const selectedTrack = roadmapTracks[selectedRoadmapDuration] || ROADMAP_TRACKS[selectedRoadmapDuration];
+                    const selectedMilestones = roadmapsData[selectedRoadmapDuration] || ROADMAPS_BY_DURATION[selectedRoadmapDuration];
+                    const showCurriculumLoading = isGeneratingRoadmap;
                     return (
                       <div className="bg-white rounded-xl border border-slate-200 p-6 shadow-xs space-y-6">
                         {/* Header for Selected Track Description */}
@@ -3770,22 +4504,27 @@ Candidate response articulates database transaction isolation and distributed co
                           <div>
                             <div className="flex items-center gap-2 mb-1">
                               <span className={`text-[11px] font-extrabold px-2.5 py-0.5 rounded-full border ${selectedTrack.badgeColor}`}>
-                                {selectedTrack.badge}
+                                {showCurriculumLoading ? 'Generating Track...' : selectedTrack.badge}
                               </span>
                               <span className="text-xs text-slate-400 font-semibold">• {selectedRoadmapDuration} Weeks Curriculum</span>
                             </div>
                             <h2 className="text-lg font-bold text-slate-900">
-                              Learning Topics &amp; Syllabus: {selectedTrack.title}
+                              {showCurriculumLoading
+                                ? `Building personalized ${roadmapTargetRole || 'role-specific'} syllabus...`
+                                : `Learning Topics & Syllabus: ${selectedTrack.title}`}
                             </h2>
                             <p className="text-xs text-slate-500 mt-0.5">
-                              {selectedTrack.overview}
+                              {showCurriculumLoading
+                                ? 'Generating tailored modules, skill tags, deliverables, and outcomes from your resume and target role.'
+                                : selectedTrack.overview}
                             </p>
                           </div>
 
                           {/* Top Proceed CTA for quick access */}
                           <button
                             onClick={handleProceedWithRoadmap}
-                            className="shrink-0 px-5 py-2.5 bg-purple-600 hover:bg-purple-700 text-white font-bold rounded-xl text-xs shadow-xs hover:shadow transition flex items-center gap-2"
+                            disabled={showCurriculumLoading}
+                            className="shrink-0 px-5 py-2.5 bg-purple-600 hover:bg-purple-700 text-white font-bold rounded-xl text-xs shadow-xs hover:shadow transition flex items-center gap-2 disabled:opacity-60"
                           >
                             <span>Proceed with {selectedRoadmapDuration}-Week Roadmap</span>
                             <ArrowRight className="w-3.5 h-3.5" />
@@ -3796,15 +4535,33 @@ Candidate response articulates database transaction isolation and distributed co
                         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                           <div className="p-3 rounded-lg bg-slate-50 border border-slate-200/80">
                             <div className="text-[11px] font-bold text-slate-400 uppercase">Target Audience &amp; Fit</div>
-                            <div className="text-xs font-semibold text-slate-800 mt-1">{selectedTrack.idealFor}</div>
+                            <div className="text-xs font-semibold text-slate-800 mt-1">
+                              {showCurriculumLoading ? (
+                                <div className="h-3.5 w-3/4 bg-slate-200 rounded animate-pulse mt-1" />
+                              ) : (
+                                selectedTrack.idealFor
+                              )}
+                            </div>
                           </div>
                           <div className="p-3 rounded-lg bg-slate-50 border border-slate-200/80">
                             <div className="text-[11px] font-bold text-slate-400 uppercase">Weekly Commitment</div>
-                            <div className="text-xs font-semibold text-slate-800 mt-1">{selectedTrack.weeklyCommitment} ({selectedTrack.difficulty})</div>
+                            <div className="text-xs font-semibold text-slate-800 mt-1">
+                              {showCurriculumLoading ? (
+                                <div className="h-3.5 w-1/2 bg-slate-200 rounded animate-pulse mt-1" />
+                              ) : (
+                                `${selectedTrack.weeklyCommitment} (${selectedTrack.difficulty})`
+                              )}
+                            </div>
                           </div>
                           <div className="p-3 rounded-lg bg-slate-50 border border-slate-200/80">
                             <div className="text-[11px] font-bold text-slate-400 uppercase">Compensation Benchmark</div>
-                            <div className="text-xs font-semibold text-emerald-700 mt-1">{selectedTrack.targetPackage}</div>
+                            <div className="text-xs font-semibold text-emerald-700 mt-1">
+                              {showCurriculumLoading ? (
+                                <div className="h-3.5 w-2/3 bg-slate-200 rounded animate-pulse mt-1" />
+                              ) : (
+                                selectedTrack.targetPackage
+                              )}
+                            </div>
                           </div>
                         </div>
 
@@ -3813,34 +4570,57 @@ Candidate response articulates database transaction isolation and distributed co
                           <div className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-3">
                             Core Modules &amp; Learning Topics Breakdown
                           </div>
-                          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                            {selectedTrack.topicsSummary.map((topic, tIdx) => (
-                              <div
-                                key={tIdx}
-                                className="p-4 rounded-xl border border-slate-200 bg-slate-50/50 hover:bg-white hover:border-purple-200 transition space-y-2.5"
-                              >
-                                <div className="flex items-center justify-between">
-                                  <h3 className="text-xs font-bold text-slate-900">{topic.category}</h3>
-                                  <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-purple-50 text-purple-700 border border-purple-200">
-                                    {topic.weeks}
-                                  </span>
+                          {showCurriculumLoading ? (
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                              {[0, 1, 2, 3].map((idx) => (
+                                <div
+                                  key={idx}
+                                  className="p-4 rounded-xl border border-slate-200 bg-slate-50/50 space-y-2.5 animate-pulse"
+                                >
+                                  <div className="flex items-center justify-between gap-2">
+                                    <div className="h-3.5 w-1/2 bg-slate-200 rounded" />
+                                    <div className="h-4 w-16 bg-purple-100 rounded" />
+                                  </div>
+                                  <div className="h-3 w-full bg-slate-200 rounded" />
+                                  <div className="h-3 w-4/5 bg-slate-200 rounded" />
+                                  <div className="flex flex-wrap gap-1.5 pt-1">
+                                    <div className="h-4 w-16 bg-white border border-slate-200 rounded" />
+                                    <div className="h-4 w-20 bg-white border border-slate-200 rounded" />
+                                    <div className="h-4 w-14 bg-white border border-slate-200 rounded" />
+                                  </div>
                                 </div>
-                                <p className="text-xs text-slate-600 leading-relaxed">
-                                  {topic.description}
-                                </p>
-                                <div className="flex flex-wrap gap-1.5 pt-1">
-                                  {topic.keySkills.map((skill, sIdx) => (
-                                    <span
-                                      key={sIdx}
-                                      className="text-[10px] bg-white border border-slate-200 px-2 py-0.5 rounded text-slate-700 font-semibold"
-                                    >
-                                      {skill}
+                              ))}
+                            </div>
+                          ) : (
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                              {selectedTrack.topicsSummary.map((topic, tIdx) => (
+                                <div
+                                  key={tIdx}
+                                  className="p-4 rounded-xl border border-slate-200 bg-slate-50/50 hover:bg-white hover:border-purple-200 transition space-y-2.5"
+                                >
+                                  <div className="flex items-center justify-between">
+                                    <h3 className="text-xs font-bold text-slate-900">{topic.category}</h3>
+                                    <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-purple-50 text-purple-700 border border-purple-200">
+                                      {topic.weeks}
                                     </span>
-                                  ))}
+                                  </div>
+                                  <p className="text-xs text-slate-600 leading-relaxed">
+                                    {topic.description}
+                                  </p>
+                                  <div className="flex flex-wrap gap-1.5 pt-1">
+                                    {topic.keySkills.map((skill, sIdx) => (
+                                      <span
+                                        key={sIdx}
+                                        className="text-[10px] bg-white border border-slate-200 px-2 py-0.5 rounded text-slate-700 font-semibold"
+                                      >
+                                        {skill}
+                                      </span>
+                                    ))}
+                                  </div>
                                 </div>
-                              </div>
-                            ))}
-                          </div>
+                              ))}
+                            </div>
+                          )}
                         </div>
 
                         {/* Deliverables & Real-world Artifacts */}
@@ -3850,14 +4630,22 @@ Candidate response articulates database transaction isolation and distributed co
                               <Target className="w-3.5 h-3.5 text-purple-600" />
                               <span>Verified Deliverables in this Track:</span>
                             </div>
-                            <ul className="space-y-1.5 text-xs text-slate-600">
-                              {selectedTrack.expectedDeliverables.map((del, dIdx) => (
-                                <li key={dIdx} className="flex items-start gap-2">
-                                  <Check className="w-3.5 h-3.5 text-emerald-600 mt-0.5 shrink-0" />
-                                  <span>{del}</span>
-                                </li>
-                              ))}
-                            </ul>
+                            {showCurriculumLoading ? (
+                              <div className="space-y-2 animate-pulse pt-1">
+                                <div className="h-3 w-5/6 bg-slate-200 rounded" />
+                                <div className="h-3 w-4/5 bg-slate-200 rounded" />
+                                <div className="h-3 w-3/4 bg-slate-200 rounded" />
+                              </div>
+                            ) : (
+                              <ul className="space-y-1.5 text-xs text-slate-600">
+                                {selectedTrack.expectedDeliverables.map((del, dIdx) => (
+                                  <li key={dIdx} className="flex items-start gap-2">
+                                    <Check className="w-3.5 h-3.5 text-emerald-600 mt-0.5 shrink-0" />
+                                    <span>{del}</span>
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
                           </div>
 
                           <div className="p-4 rounded-xl border border-slate-200 bg-slate-50/30 space-y-2">
@@ -3865,14 +4653,22 @@ Candidate response articulates database transaction isolation and distributed co
                               <Award className="w-3.5 h-3.5 text-purple-600" />
                               <span>Expected Career &amp; Interview Outcomes:</span>
                             </div>
-                            <ul className="space-y-1.5 text-xs text-slate-600">
-                              {selectedTrack.outcomes.map((outc, oIdx) => (
-                                <li key={oIdx} className="flex items-start gap-2">
-                                  <CheckCircle className="w-3.5 h-3.5 text-purple-600 mt-0.5 shrink-0" />
-                                  <span>{outc}</span>
-                                </li>
-                              ))}
-                            </ul>
+                            {showCurriculumLoading ? (
+                              <div className="space-y-2 animate-pulse pt-1">
+                                <div className="h-3 w-4/5 bg-slate-200 rounded" />
+                                <div className="h-3 w-5/6 bg-slate-200 rounded" />
+                                <div className="h-3 w-2/3 bg-slate-200 rounded" />
+                              </div>
+                            ) : (
+                              <ul className="space-y-1.5 text-xs text-slate-600">
+                                {selectedTrack.outcomes.map((outc, oIdx) => (
+                                  <li key={oIdx} className="flex items-start gap-2">
+                                    <CheckCircle className="w-3.5 h-3.5 text-purple-600 mt-0.5 shrink-0" />
+                                    <span>{outc}</span>
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
                           </div>
                         </div>
 
@@ -3889,7 +4685,8 @@ Candidate response articulates database transaction isolation and distributed co
 
                           <button
                             onClick={handleProceedWithRoadmap}
-                            className="w-full sm:w-auto px-6 py-3 bg-purple-600 hover:bg-purple-700 text-white font-bold rounded-xl shadow-md hover:shadow-lg transition flex items-center justify-center gap-2 text-sm shrink-0"
+                            disabled={showCurriculumLoading}
+                            className="w-full sm:w-auto px-6 py-3 bg-purple-600 hover:bg-purple-700 text-white font-bold rounded-xl shadow-md hover:shadow-lg transition flex items-center justify-center gap-2 text-sm shrink-0 disabled:opacity-60"
                           >
                             <span>Proceed with {selectedRoadmapDuration}-Week Roadmap</span>
                             <ArrowRight className="w-4 h-4" />
@@ -3910,11 +4707,17 @@ Candidate response articulates database transaction isolation and distributed co
                       <div className="flex flex-wrap items-center gap-2 mb-2">
                         <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-purple-50 text-purple-700 border border-purple-200 text-[11px] font-bold">
                           <CheckSquare className="w-3.5 h-3.5" />
-                          <span>Active Track: {ROADMAP_TRACKS[activeRoadmapDuration]?.title}</span>
+                          <span>Active Track: {(roadmapTracks[activeRoadmapDuration] || ROADMAP_TRACKS[activeRoadmapDuration])?.title}</span>
                         </span>
-                        <span className={`text-[11px] font-extrabold px-2.5 py-0.5 rounded-full border ${ROADMAP_TRACKS[activeRoadmapDuration]?.badgeColor}`}>
-                          {ROADMAP_TRACKS[activeRoadmapDuration]?.badge}
+                        <span className={`text-[11px] font-extrabold px-2.5 py-0.5 rounded-full border ${(roadmapTracks[activeRoadmapDuration] || ROADMAP_TRACKS[activeRoadmapDuration])?.badgeColor}`}>
+                          {(roadmapTracks[activeRoadmapDuration] || ROADMAP_TRACKS[activeRoadmapDuration])?.badge}
                         </span>
+                        {(roadmapTargetRole || roadmapDetectedRole) && (
+                          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-purple-100 text-purple-800 border border-purple-300 text-[11px] font-extrabold">
+                            <Sparkles className="w-3 h-3" />
+                            <span>{roadmapTargetRole || roadmapDetectedRole}</span>
+                          </span>
+                        )}
                       </div>
                       <h1 className="text-xl font-bold text-slate-900">
                         Learning Roadmap Tracker ({activeRoadmapDuration} Weeks)
@@ -3925,6 +4728,21 @@ Candidate response articulates database transaction isolation and distributed co
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2.5">
+                      {/* Switch / Refresh Role Button */}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsRoadmapConfirmed(false);
+                          setShowRoleSwitcher(true);
+                        }}
+                        disabled={isGeneratingRoadmap}
+                        className="px-3 py-1.5 rounded-lg border border-slate-300 text-slate-700 bg-white hover:bg-slate-50 text-xs font-bold flex items-center gap-1.5 transition shadow-2xs disabled:opacity-60"
+                        title="Switch target role or regenerate curriculum from resume"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 text-purple-600 ${isGeneratingRoadmap ? 'animate-spin' : ''}`} />
+                        <span>Switch / Refresh Role</span>
+                      </button>
+
                       {/* Change Duration Button */}
                       <button
                         onClick={() => setIsRoadmapConfirmed(false)}
@@ -4227,12 +5045,12 @@ Candidate response articulates database transaction isolation and distributed co
                   <select
                     value={selectedAtsJob.id}
                     onChange={(e) => {
-                      const found = INITIAL_JOBS.find((j) => j.id === e.target.value);
+                      const found = availableJobsPool.find((j) => j.id === e.target.value);
                       if (found) setSelectedAtsJob(found);
                     }}
                     className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-lg text-xs font-bold text-slate-800"
                   >
-                    {INITIAL_JOBS.map((j) => (
+                    {availableJobsPool.map((j) => (
                       <option key={j.id} value={j.id}>
                         {j.role} • {j.company} ({j.minLpa} - {j.maxLpa} LPA)
                       </option>
@@ -4710,27 +5528,7 @@ Candidate response articulates database transaction isolation and distributed co
                       </button>
 
                       <button
-                        onClick={() => {
-                          if (applications.some((a) => a.jobId === job.id)) {
-                            alert('Application already saved in tracker.');
-                            return;
-                          }
-                          const newApp: ApplicationRecord = {
-                            id: `APP-${Date.now()}`,
-                            jobId: job.id,
-                            role: job.role,
-                            company: job.company,
-                            location: job.location,
-                            workMode: job.workMode,
-                            salaryMin: job.minLpa,
-                            salaryMax: job.maxLpa,
-                            status: 'Saved',
-                            notes: `Saved from Job Intelligence (Match Score: ${job.matchScore})`,
-                            updatedAt: new Date().toISOString().slice(0, 10)
-                          };
-                          setApplications((prev) => [newApp, ...prev]);
-                          setActiveTab('applications');
-                        }}
+                        onClick={() => handleSaveApplication(job)}
                         className="px-4 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition"
                       >
                         Save to Applications
@@ -4782,7 +5580,7 @@ Candidate response articulates database transaction isolation and distributed co
                       }}
                       className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-lg text-xs font-bold text-slate-900"
                     >
-                      {INITIAL_JOBS.map((j) => (
+                      {availableJobsPool.map((j) => (
                         <option key={j.id} value={j.role}>
                           {j.role}
                         </option>
@@ -5089,36 +5887,93 @@ Candidate response articulates database transaction isolation and distributed co
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {applications.map((app) => (
-                      <tr key={app.id} className="hover:bg-slate-50/70">
-                        <td className="py-3 px-3">
-                          <div className="font-bold text-slate-900">{app.role}</div>
-                          <div className="text-slate-500 text-[11px]">{app.company}</div>
+                    {applications.length === 0 ? (
+                      <tr>
+                        <td colSpan={5} className="py-10 px-3 text-center text-slate-500">
+                          <div className="text-xs font-semibold text-slate-700">
+                            No saved applications yet
+                          </div>
+                          <div className="text-[11px] text-slate-400 mt-1">
+                            Click &ldquo;Browse Job Catalog&rdquo; above to explore matching roles and save them here.
+                          </div>
                         </td>
-                        <td className="py-3 px-3 text-slate-600">
-                          {app.location} ({app.workMode})
-                        </td>
-                        <td className="py-3 px-3 font-semibold text-slate-800">
-                          {app.salaryMin} - {app.salaryMax} LPA
-                        </td>
-                        <td className="py-3 px-3">
-                          <span
-                            className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                              app.status === 'Assessment'
-                                ? 'bg-purple-100 text-purple-800'
-                                : app.status === 'Applied'
-                                ? 'bg-amber-100 text-amber-800'
-                                : app.status === 'Interview'
-                                ? 'bg-purple-100 text-purple-800'
-                                : 'bg-slate-100 text-slate-700'
-                            }`}
-                          >
-                            {app.status}
-                          </span>
-                        </td>
-                        <td className="py-3 px-3 text-slate-500 text-[11px] max-w-xs">{app.notes}</td>
                       </tr>
-                    ))}
+                    ) : (
+                      applications.map((app) => (
+                        <tr key={app.id} className="hover:bg-slate-50/70">
+                          <td className="py-3 px-3">
+                            <div className="font-bold text-slate-900">{app.role}</div>
+                            <div className="text-slate-500 text-[11px]">{app.company}</div>
+                          </td>
+                          <td className="py-3 px-3 text-slate-600">
+                            {app.location} ({app.workMode})
+                          </td>
+                          <td className="py-3 px-3 font-semibold text-slate-800">
+                            {app.ctcBand || `${app.salaryMin} - ${app.salaryMax} LPA`}
+                          </td>
+                          <td className="py-3 px-3">
+                            <select
+                              aria-label={`Pipeline status for ${app.role}`}
+                              value={app.status}
+                              onChange={(e) =>
+                                handleUpdateApplication(app.id, {
+                                  status: e.target.value as ApplicationRecord['status'],
+                                })
+                              }
+                              className={`px-2 py-0.5 rounded text-[10px] font-bold border-0 cursor-pointer focus:outline-none focus:ring-1 focus:ring-purple-400 ${
+                                app.status === 'Assessment'
+                                  ? 'bg-purple-100 text-purple-800'
+                                  : app.status === 'Applied'
+                                  ? 'bg-amber-100 text-amber-800'
+                                  : app.status === 'Interview'
+                                  ? 'bg-purple-100 text-purple-800'
+                                  : 'bg-slate-100 text-slate-700'
+                              }`}
+                            >
+                              {(['Saved', 'Applied', 'Assessment', 'Interview', 'Offer', 'Rejected'] as const).map(
+                                (statusOption) => (
+                                  <option key={statusOption} value={statusOption} className="bg-white text-slate-800">
+                                    {statusOption}
+                                  </option>
+                                )
+                              )}
+                            </select>
+                          </td>
+                          <td className="py-3 px-3 text-slate-500 text-[11px] max-w-xs">
+                            <div className="flex items-center gap-2">
+                              <input
+                                type="text"
+                                aria-label={`Notes for ${app.role}`}
+                                defaultValue={app.notes}
+                                key={`${app.id}-${app.notes}`}
+                                placeholder="Add notes..."
+                                onBlur={(e) => {
+                                  const next = e.target.value.trim();
+                                  if (next !== app.notes) {
+                                    handleUpdateApplication(app.id, { notes: next });
+                                  }
+                                }}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    (e.target as HTMLInputElement).blur();
+                                  }
+                                }}
+                                className="w-full bg-transparent text-slate-500 text-[11px] border border-transparent hover:border-slate-200 focus:border-purple-300 focus:bg-white rounded px-1 py-0.5 outline-none transition"
+                              />
+                              <button
+                                type="button"
+                                aria-label={`Remove ${app.role} application`}
+                                title="Remove application"
+                                onClick={() => handleDeleteApplication(app.id)}
+                                className="p-1 text-slate-400 hover:text-rose-600 transition shrink-0"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))
+                    )}
                   </tbody>
                 </table>
               </div>
